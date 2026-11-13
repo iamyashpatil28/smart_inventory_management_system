@@ -1,0 +1,76 @@
+# ==========================
+# ENVIRONMENT & SECRETS
+# ==========================
+.env
+.env.local
+*.local
+config.json
+
+# ==========================
+# PYTHON & VIRTUAL ENVIRONMENTS
+# ==========================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv/
+
+# ==========================
+# DEPENDENCIES & PACKAGE MANAGERS
+# ==========================
+.eggs/
+*.egg-info/
+dist/
+build/
+eggs/
+parts/
+var/
+wheels/
+share/python-wheels/
+*.manifest
+*.spec
+
+# ==========================
+# DATABASE & LOCAL STORAGE
+# ==========================
+*.db
+*.sqlite3
+*.sqlite
+data/db/
+*.log
+
+# ==========================
+# CAD, CSV & LOCAL DATA FILES
+# ==========================
+uploads/
+exports/
+output/
+data/raw/*.csv
+!data/raw/sample_cad_input.csv
+
+# ==========================
+# IDEs & EDITORS
+# ==========================
+.vscode/
+.idea/
+*.swp
+*.swo
+*.iml
+.project
+.pydevproject
+.settings/
+
+# ==========================
+# OPERATING SYSTEM FILES
+# ==========================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
