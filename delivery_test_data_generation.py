@@ -17,6 +17,8 @@ expected_delivery_days = rng.integers(2, 11, size=n_rows)
 #weekend lag
 weekday = order_dates.dayofweek
 weekend_lag = (weekday > 3 ).astype(int) * rng.integers(0,3, size = n_rows)
+
+#Random
 random_offset = rng.integers(-2, 4, size=n_rows)
 
 #month variation
