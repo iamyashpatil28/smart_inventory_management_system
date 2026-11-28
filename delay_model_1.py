@@ -7,9 +7,9 @@ model = joblib.load("delay_model.joblib")
 # 2. Prepare new data 
 
 new_orders = pd.DataFrame({
-    "order_date": ["2026-03-02", "2026-06-05", "2026-12-10"],
-    "expected_delivery_days": [5, 7, 4],
-    "supplier_id": ["A", "B", "C"],
+    "order_date": ['2025-02-02', "2026-06-05", "2026-12-10"],
+    "expected_delivery_days": [9, 7, 4],
+    "supplier_id": ["C", "B", "A"],
 })
 dates = pd.to_datetime(new_orders["order_date"])
 new_orders['order_day_of_week'] = dates.dt.dayofweek
