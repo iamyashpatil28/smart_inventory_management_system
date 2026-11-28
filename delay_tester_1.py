@@ -1,4 +1,11 @@
 import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+import joblib
 
 #data_importer
 df = pd.read_csv("proof_of_concept_data.csv")
@@ -12,7 +19,7 @@ df["is_weekend_order"] = (df["order_day_of_week"] >= 5).astype(int)
 
 #Target DATA
 if "delay_days" not in df.columns:
-  df["delay_days"] = df["actual_lead_days"] - df["expected_lead_days"]
+  df["delay_days"] = df["actual_delivery_days"] - df["expected_delivery_days"]
 
 #COLUMNS
 categorical_cols = ["supplier_id", "warehouse_id", "part_id"]
@@ -30,9 +37,57 @@ cat_present = [c for c in categorical_cols if c in df.columns]
 num_present = [c for c in numeric_cols if c in df.columns]
 clean_df = df[cat_present + num_present + [target_col]].dropna().copy()
 
-X = clean_df[cat_present + num_present]
+x = clean_df[cat_present + num_present]
 y = clean_df[target_col]
 
 #80% training and 20% testing
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, random_state=42
+x_train, x_test, y_train, y_test = train_test_split(
+    x,
+    y,
+    test_size=0.2,
+    random_state=42,
+  )
+
+# Build preprocessing + Random Forest pipeline
+transformers = []
+if cat_present:
+  transformers.append(
+      ("cat", OneHotEncoder(handle_unknown="ignore"), cat_present)
+  )
+
+transformers.append(("num", "passthrough", num_present))
+
+#Adding everything inside the pipeline
+model = Pipeline(
+    steps=[
+        ("prep", ColumnTransformer(transformers=transformers)),
+        (
+            "rf",
+            RandomForestRegressor(
+                n_estimators=200,
+                max_depth=8,
+                min_samples_leaf=10,
+                random_state=42,
+                n_jobs=-1,
+            ),
+        ),
+    ]
+)
+
+#training
+model.fit(x_train, y_train)
+preds = model.predict(x_test)
+
+#testing
+mae = mean_absolute_error(y_test, preds) #Finds average error
+r2 = r2_score(y_test, preds) #Finds 
+
+print(f"Test MAE: {mae:.2f} days")
+print(f"Test R²: {r2:.3f}") #Compared how well model is guessing compared to just guessing the average everytime -> 1 = perfect, 0 = no better than avg, -ve = worse than avergae
+
+train_preds = model.predict(x_train)
+print(f"Train MAE: {mean_absolute_error(y_train, train_preds):.3f} days | Train R²: {r2_score(y_train, train_preds):.3f}")
+
+#Save trained model
+joblib.dump(model, "delay_model.joblib")
+print("Saved trained model to delay_model.joblib")
