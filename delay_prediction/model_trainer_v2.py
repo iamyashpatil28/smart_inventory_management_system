@@ -6,9 +6,12 @@ from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
+from pathlib import Path
 
 # data_importer
-df = pd.read_csv("data_v2.csv")
+BASE_DIR = Path(__file__).resolve().parent
+csv_path = BASE_DIR / "data_v2.csv"
+df = pd.read_csv(csv_path)
 print(df.head())
 
 # Calender converter
