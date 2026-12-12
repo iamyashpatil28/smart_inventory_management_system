@@ -11,7 +11,7 @@ streams = {
         "base_share": 0.65,
         "skus": [
             {"part_id": "EPX_BASE_101", "part_name": "Bisphenol-A Epoxy Base Resin"},
-            {"part_id": "EPX_NOV_102",  "part_name": "Epoxy Novolac Resin"},
+            {"part_id": "EPX_NOV_102", "part_name": "Epoxy Novolac Resin"},
         ],
     },
     "STREAM_2_HARDENER": {
@@ -19,8 +19,8 @@ streams = {
         "warehouse_cap_kg": 9000,
         "base_share": 0.25,
         "skus": [
-            {"part_id": "HRD_AMN_201",  "part_name": "Polyamide Curing Hardener"},
-            {"part_id": "HRD_CYC_202",  "part_name": "Cycloaliphatic Amine Hardener"},
+            {"part_id": "HRD_AMN_201", "part_name": "Polyamide Curing Hardener"},
+            {"part_id": "HRD_CYC_202", "part_name": "Cycloaliphatic Amine Hardener"},
         ],
     },
     "STREAM_3_DILUENT": {
@@ -28,23 +28,22 @@ streams = {
         "warehouse_cap_kg": 6000,
         "base_share": 0.10,
         "skus": [
-            {"part_id": "DIL_RCT_301",  "part_name": "Reactive Epoxy Diluent"},
-            {"part_id": "DIL_SLV_302",  "part_name": "Low-Viscosity Glycidyl Ether"},
+            {"part_id": "DIL_RCT_301", "part_name": "Reactive Epoxy Diluent"},
+            {"part_id": "DIL_SLV_302", "part_name": "Low-Viscosity Glycidyl Ether"},
         ],
     },
 }
 
 # Realistic Epoxy Formulation Recipes (Resin : Hardener : Diluent sum to 1.00)
-# Weighted so overall plant average stays ~ 65% Resin : 25% Hardener : 10% Diluent
 recipes = [
     {
         "name": "STD_POLYAMIDE_COAT",
         "prob": 0.55,
         "ratios": {"STREAM_1_RESIN": 0.65, "STREAM_2_HARDENER": 0.25, "STREAM_3_DILUENT": 0.10},
         "sku_split": {
-            "STREAM_1_RESIN":    (0.80, 0.20),  # 80% EPX_BASE_101, 20% EPX_NOV_102
-            "STREAM_2_HARDENER": (0.75, 0.25),  # 75% HRD_AMN_201, 25% HRD_CYC_202
-            "STREAM_3_DILUENT":  (0.70, 0.30),  # 70% DIL_RCT_301, 30% DIL_SLV_302
+            "STREAM_1_RESIN": (0.80, 0.20),
+            "STREAM_2_HARDENER": (0.75, 0.25),
+            "STREAM_3_DILUENT": (0.70, 0.30),
         },
     },
     {
@@ -52,9 +51,9 @@ recipes = [
         "prob": 0.25,
         "ratios": {"STREAM_1_RESIN": 0.60, "STREAM_2_HARDENER": 0.26, "STREAM_3_DILUENT": 0.14},
         "sku_split": {
-            "STREAM_1_RESIN":    (0.85, 0.15),
-            "STREAM_2_HARDENER": (0.35, 0.65),  # Cycloaliphatic amine favored for fast/low-visc cure
-            "STREAM_3_DILUENT":  (0.30, 0.70),  # Low-viscosity glycidyl ether favored
+            "STREAM_1_RESIN": (0.85, 0.15),
+            "STREAM_2_HARDENER": (0.35, 0.65),
+            "STREAM_3_DILUENT": (0.30, 0.70),
         },
     },
     {
@@ -62,9 +61,9 @@ recipes = [
         "prob": 0.20,
         "ratios": {"STREAM_1_RESIN": 0.70, "STREAM_2_HARDENER": 0.24, "STREAM_3_DILUENT": 0.06},
         "sku_split": {
-            "STREAM_1_RESIN":    (0.30, 0.70),  # Epoxy Novolac Resin favored
+            "STREAM_1_RESIN": (0.30, 0.70),
             "STREAM_2_HARDENER": (0.40, 0.60),
-            "STREAM_3_DILUENT":  (0.75, 0.25),
+            "STREAM_3_DILUENT": (0.75, 0.25),
         },
     },
 ]
@@ -73,7 +72,6 @@ recipes = [
 dates = pd.date_range("2025-01-01", "2026-12-31", freq="D")
 n_days = len(dates)
 
-# Base factory mixing output: ~1,800 kg/day on regular weekdays
 base_factory_output_kg = 1800.0
 
 month_mult = np.array([
@@ -85,27 +83,26 @@ month_mult = np.array([
     for d in dates
 ])
 
-# Weekend plant slowdown (Sat = 0.60x, Sun = 0.20x maintenance-only)
 dow = dates.dayofweek.to_numpy()
 dow_mult = np.where(dow == 6, 0.20, np.where(dow == 5, 0.60, 1.0))
 
-# 3. Inject Rush-Batch Demand Spikes (1 to 3 day bursts, ~6.5% trigger rate on weekdays)
+# 3. Inject Rush-Batch Demand Spikes (1 to 3 day bursts on weekdays)
 spike_mult = np.ones(n_days, dtype=float)
 spike_reason = np.array(["NORMAL"] * n_days, dtype=object)
 
 i = 0
 while i < n_days:
     if dow[i] < 5 and rng.random() < 0.065:
-        burst_len = int(rng.integers(1, 4))  # 1 to 3 consecutive days
+        burst_len = int(rng.integers(1, 4))
         burst_factor = float(rng.uniform(1.60, 2.40))
         end_idx = min(n_days, i + burst_len)
         spike_mult[i:end_idx] = burst_factor
         spike_reason[i:end_idx] = "RUSH_BATCH_SURGE"
-        i = end_idx + int(rng.integers(4, 9))  # Cooldown gap
+        i = end_idx + int(rng.integers(4, 9))
     else:
         i += 1
 
-# 4. Generate Coupled Daily Chemical Consumption
+# 4. Generate Coupled Daily Chemical Consumption with Recipe-Aware Baseline
 rows = []
 recipe_probs = [r["prob"] for r in recipes]
 
@@ -114,27 +111,24 @@ for idx, dt in enumerate(dates):
     batch_noise = rng.normal(0.0, expected_batch_kg * 0.08)
     actual_batch_kg = max(0.0, expected_batch_kg * spike_mult[idx] + batch_noise)
 
-    # Pick dominant formulation recipe for the day's production run
     rec = recipes[int(rng.choice(len(recipes), p=recipe_probs))]
 
     for stream_id, s_cfg in streams.items():
         stream_ratio = rec["ratios"][stream_id]
         sku_weights = rec["sku_split"][stream_id]
 
-        # Expected baseline vs actual coupled consumption for this stream
-        stream_expected_kg = expected_batch_kg * s_cfg["base_share"]
-        # Small +/- 3% batching/scrap variance per chemical line
+        # Normal stream consumption for TODAY's scheduled batch & recipe
+        stream_recipe_expected_kg = expected_batch_kg * stream_ratio
         line_variance = float(rng.uniform(0.97, 1.03))
         stream_actual_kg = actual_batch_kg * stream_ratio * line_variance
 
         for sku_idx, sku in enumerate(s_cfg["skus"]):
-            # Baseline share per SKU
-            avg_sku_share = sum(r["prob"] * r["sku_split"][stream_id][sku_idx] for r in recipes)
-            sku_expected_kg = round(stream_expected_kg * avg_sku_share, 1)
+            # Recipe-aware expected baseline (eliminates false spike flags from recipe mix swaps)
+            sku_expected_kg = round(stream_recipe_expected_kg * sku_weights[sku_idx], 1)
             sku_demand_kg = round(max(0.0, stream_actual_kg * sku_weights[sku_idx]), 1)
 
             ratio_vs_base = round(sku_demand_kg / max(sku_expected_kg, 1.0), 2)
-            is_spike = int((spike_mult[idx] > 1.3) or (ratio_vs_base >= 1.45 and sku_demand_kg > 50))
+            is_spike = int((spike_mult[idx] > 1.3) or (ratio_vs_base >= 1.35 and sku_demand_kg > 50))
 
             rows.append({
                 "date": dt.strftime("%Y-%m-%d"),
@@ -183,6 +177,9 @@ weekly_df.to_csv("weekly_chemical_demand_spikes.csv", index=False)
 print("=== Stream Consumption Mass Share Check (Target ~ 65% : 25% : 10%) ===")
 stream_totals = daily_df.groupby("stream_id")["demand_kg"].sum()
 print((stream_totals / stream_totals.sum() * 100).round(1).astype(str) + "%")
+
+print("\n=== Spike Rate by SKU (Should Be Consistent Across SKUs) ===")
+print((daily_df.groupby("part_id")["is_spike"].mean() * 100).round(1).astype(str) + "%")
 
 print(f"\nSaved {len(daily_df)} daily rows -> daily_chemical_demand_spikes.csv (Daily spike rate: {daily_df['is_spike'].mean():.1%})")
 print(f"Saved {len(weekly_df)} weekly rows -> weekly_chemical_demand_spikes.csv (Weekly spike rate: {weekly_df['is_weekly_spike'].mean():.1%})")
