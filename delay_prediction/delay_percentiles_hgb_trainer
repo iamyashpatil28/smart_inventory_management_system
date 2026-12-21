@@ -1,0 +1,116 @@
+from pathlib import Path
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.metrics import mean_pinball_loss
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+# Block 1: Paths & raw CSV load
+BASE_DIR = Path(__file__).resolve().parent
+csv_path = BASE_DIR / "data_v2.csv"
+df = pd.read_csv(csv_path)
+
+# Block 2: Calendar feature engineering
+order_dt = pd.to_datetime(df["order_date"])
+df["order_day_of_week"] = order_dt.dt.day_of_week
+df["order_month"] = order_dt.dt.month
+df["is_weekend_order"] = (df["order_day_of_week"] >= 5).astype(int)
+
+# Block 3: Target creation & extreme-tail filter
+if "delay_days" not in df.columns:
+    df["delay_days"] = df["actual_lead_days"] - df["expected_lead_days"]
+
+df = df[df["delay_days"] <= 6].copy()
+
+# Block 4: Feature selection & row cleaning
+categorical_cols = [
+    "warehouse_id",
+    "part_id",
+    "supplier_name",
+    "supplier_tier",
+    "package_type",
+]
+numeric_cols = [
+    "order_day_of_week",
+    "is_late_week_order",
+    "order_month",
+    "package_count",
+    "unit_weight_kg",
+    "order_qty_kg",
+    "warehouse_cap_kg",
+    "shelf_life_days",
+    "expected_lead_days",
+    "is_weekend_order",
+]
+target_col = "delay_days"
+
+cat_present = [c for c in categorical_cols if c in df.columns]
+num_present = [c for c in numeric_cols if c in df.columns]
+clean_df = df[cat_present + num_present + [target_col]].dropna().copy()
+
+X = clean_df[cat_present + num_present]
+y = clean_df[target_col]
+
+# Block 5: Train / test split
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
+
+# Block 6: Train one quantile HGB pipeline per target percentile
+quantiles = (0.10, 0.50, 0.90)
+models = {}
+
+for q in quantiles:
+    transformers = []
+    if cat_present:
+        transformers.append(
+            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cat_present)
+        )
+    transformers.append(("num", "passthrough", num_present))
+
+    pipe = Pipeline(
+        steps=[
+            ("prep", ColumnTransformer(transformers=transformers)),
+            (
+                "hgb",
+                HistGradientBoostingRegressor(
+                    loss="quantile",
+                    quantile=q,
+                    max_iter=150,
+                    learning_rate=0.05,
+                    max_depth=6,
+                    min_samples_leaf=15,
+                    random_state=42,
+                ),
+            ),
+        ]
+    )
+    pipe.fit(X_train, y_train)
+    models[q] = pipe
+
+# Block 7: Non-crossing sort & evaluation diagnostics
+raw_test = np.column_stack([models[q].predict(X_test) for q in quantiles])
+preds_test = np.sort(raw_test, axis=1)
+p10, p50, p90 = preds_test[:, 0], preds_test[:, 1], preds_test[:, 2]
+
+for idx, q in enumerate(quantiles):
+    loss = mean_pinball_loss(y_test, preds_test[:, idx], alpha=q)
+    cov = (y_test.to_numpy() <= preds_test[:, idx]).mean()
+    print(f"q{int(q*100):02d} -> pinball={loss:.3f}, empirical_cdf={cov:.1%}")
+
+in_band = ((y_test.to_numpy() >= p10) & (y_test.to_numpy() <= p90)).mean()
+print(f"p10-p90 coverage: {in_band:.1%} | avg width: {(p90 - p10).mean():.2f} days")
+
+# Block 8: Save bundle without overwriting delay_model_v2_hgb.joblib
+bundle = {
+    "quantiles": quantiles,
+    "models": models,
+    "feature_cols": cat_present + num_present,
+}
+out_path = BASE_DIR / "delay_percentiles_hgb.joblib"
+joblib.dump(bundle, out_path)
+print(f"Saved {out_path.name}")
