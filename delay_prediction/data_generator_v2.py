@@ -1,10 +1,9 @@
+from pathlib import Path
+from typing import Any
 import numpy as np
 import pandas as pd
 
-rng = np.random.default_rng(42)
-
-# 1. Domain Configuration: 3-Stream Epoxy Formulation
-streams = [
+DEFAULT_STREAMS: list[dict[str, Any]] = [
     {
         "part_id": "EPX-101",
         "part_name": "Bisphenol-A Epoxy Base Resin",
@@ -40,8 +39,7 @@ streams = [
     },
 ]
 
-# Supplier profiles: Primary (~65-70% On-Time/Early) vs Backup (longer lead + higher delay risk)
-supplier_profiles = {
+DEFAULT_SUPPLIER_PROFILES: dict[str, dict[str, Any]] = {
     "Hexion Specialty Chemicals": {"tier": "Primary", "base_lead": 4.0, "p_early": 0.25, "p_ontime": 0.43, "late_scale": 1.2},
     "Olin Specialty Resins":      {"tier": "Backup",  "base_lead": 9.0, "p_early": 0.08, "p_ontime": 0.27, "late_scale": 2.4},
     "Evonik Curing Agents":       {"tier": "Primary", "base_lead": 5.0, "p_early": 0.22, "p_ontime": 0.45, "late_scale": 1.3},
@@ -50,107 +48,170 @@ supplier_profiles = {
     "Kukdo Chemical Co.":         {"tier": "Backup",  "base_lead": 8.5, "p_early": 0.07, "p_ontime": 0.28, "late_scale": 2.5},
 }
 
-warehouses = ["WH-NORTH", "WH-WEST", "WH-SOUTH"]
+DEFAULT_WAREHOUSES = ["WH-NORTH", "WH-WEST", "WH-SOUTH"]
 
-# 2. Generate 2025 B2B Order Dates (Shift Sat/Sun triggers to Monday)
-raw_dates = pd.date_range(start="2025-01-01", end="2025-12-31", freq="D")
-rows = []
-shp_counter = 1
 
-for dt in raw_dates:
-    dow = dt.dayofweek  # 0=Mon .. 6=Sun
-    # Simulate ~2 B2B purchase orders per business day (~730 total/year)
-    if dow >= 5:
-        continue  # Skip Saturday/Sunday order placement; weekend demand rolls into Monday
+def generate_orders(
+    start_date: str = "2025-01-01",
+    end_date: str = "2025-12-31",
+    seed: int = 42,
+    streams: list[dict[str, Any]] | None = None,
+    supplier_profiles: dict[str, dict[str, Any]] | None = None,
+    warehouses: list[str] | None = None,
+    warehouse_caps_kg: dict[str, float] | None = None,
+    backup_share: float = 0.20,
+    peak_months: tuple[int, ...] = (3, 5, 10, 11),
+    skip_weekends: bool = True,
+    monday_order_probs: tuple[float, float, float] = (0.25, 0.50, 0.25),
+    weekday_order_probs: tuple[float, float, float] = (0.30, 0.50, 0.20),
+    late_week_cutoff_dow: int = 3,
+    output_csv: Path | str | None = None,
+) -> pd.DataFrame:
+    """Generate synthetic epoxy supply-chain order and arrival records with configurable parameters."""
+    if not (0.0 <= backup_share <= 1.0):
+        raise ValueError("backup_share must be between 0.0 and 1.0")
 
-    # Monday absorbs slightly more orders from weekend MRP triggers
-    n_orders = int(rng.choice([2, 3, 4], p=[0.25, 0.50, 0.25])) if dow == 0 else int(rng.choice([1, 2, 3], p=[0.30, 0.50, 0.20]))
+    stream_list = streams if streams is not None else DEFAULT_STREAMS
+    profiles = supplier_profiles if supplier_profiles is not None else DEFAULT_SUPPLIER_PROFILES
+    wh_list = warehouses if warehouses is not None else DEFAULT_WAREHOUSES
 
-    month = dt.month
-    is_peak_month = month in [3, 5, 10, 11]
-    is_late_week = int(dow >= 3)  # Thursday (3) or Friday (4) B2B cutoff risk
+    if not stream_list or not profiles or not wh_list:
+        raise ValueError("streams, supplier_profiles, and warehouses must be non-empty.")
 
-    for _ in range(n_orders):
-        stream = streams[int(rng.integers(0, len(streams)))]
-        wh_id = str(rng.choice(warehouses))
+    # Validate supplier profile coverage upfront
+    missing_suppliers = sorted({
+        sup
+        for s in stream_list
+        for sup in (s["primary_sup"], s["backup_sup"])
+        if sup not in profiles
+    })
+    if missing_suppliers:
+        raise ValueError(f"Missing supplier_profiles entries for: {missing_suppliers}")
 
-        # 80% Primary supplier, 20% Backup supplier
-        use_backup = rng.random() < 0.20
-        sup_name = stream["backup_sup"] if use_backup else stream["primary_sup"]
-        sup_cfg = supplier_profiles[sup_name]
+    rng = np.random.default_rng(seed)
+    raw_dates = pd.date_range(start=start_date, end=end_date, freq="D")
 
-        # Expected lead time (rounded to 0.5 days)
-        expected_lead = sup_cfg["base_lead"] + (0.5 if is_peak_month else 0.0)
+    rows: list[dict[str, Any]] = []
+    shp_counter = 1
+    order_sizes = [2, 3, 4]
+    weekday_sizes = [1, 2, 3]
 
-        # Shift delay probabilities slightly during Thu/Fri or peak months
-        late_bump = (0.08 if is_late_week else 0.0) + (0.07 if is_peak_month else 0.0)
-        p_early = max(0.05, sup_cfg["p_early"] - late_bump * 0.5)
-        p_ontime = max(0.15, sup_cfg["p_ontime"] - late_bump * 0.5)
+    for dt in raw_dates:
+        dow = dt.dayofweek  # 0=Mon .. 6=Sun
+        if skip_weekends and dow >= 5:
+            continue
 
-        roll = rng.random()
-        if roll < p_early:
-            # Early by 0.5 to 1.5 days
-            delay_days = -float(rng.choice([0.5, 1.0, 1.5], p=[0.5, 0.35, 0.15]))
-        elif roll < p_early + p_ontime:
-            # Exactly on time
-            delay_days = 0.0
+        if dow == 0:
+            n_orders = int(rng.choice(order_sizes, p=monday_order_probs))
         else:
-            # Delayed: exponential tail rounded to 0.5-day increments
-            raw_late = max(0.5, rng.exponential(scale=sup_cfg["late_scale"]))
-            delay_days = float(np.round(raw_late * 2) / 2)
+            n_orders = int(rng.choice(weekday_sizes, p=weekday_order_probs))
 
-        actual_lead = max(1.0, expected_lead + delay_days)
-        delay_days = round(actual_lead - expected_lead, 1)
+        month = dt.month
+        is_peak_month = month in peak_months
+        is_late_week = int(dow >= late_week_cutoff_dow)
 
-        if delay_days < 0:
-            status = "Early"
-        elif delay_days == 0:
-            status = "On-Time"
-        else:
-            status = "Delayed"
+        for _ in range(n_orders):
+            stream = stream_list[int(rng.integers(0, len(stream_list)))]
+            wh_id = str(rng.choice(wh_list))
 
-        # Quantities & Packaging Math
-        pkg_count = int(rng.integers(stream["pkg_range"][0], stream["pkg_range"][1] + 1))
-        order_qty_kg = pkg_count * stream["unit_weight_kg"]
+            use_backup = rng.random() < backup_share
+            sup_name = stream["backup_sup"] if use_backup else stream["primary_sup"]
+            sup_cfg = profiles[sup_name]
 
-        # Dates
-        mfg_offset = int(rng.integers(5, 31))
-        mfg_date = dt - pd.Timedelta(days=mfg_offset)
-        expiry_date = mfg_date + pd.Timedelta(days=stream["shelf_life_days"])
-        exp_arrival = dt + pd.to_timedelta(expected_lead, unit="D")
-        act_arrival = dt + pd.to_timedelta(actual_lead, unit="D")
+            expected_lead = sup_cfg["base_lead"] + (0.5 if is_peak_month else 0.0)
 
-        rows.append({
-            "shipment_id": f"SHP-{shp_counter:05d}",
-            "order_date": dt.strftime("%Y-%m-%d"),
-            "order_day_of_week": dow,
-            "is_late_week_order": is_late_week,
-            "warehouse_id": wh_id,
-            "part_id": stream["part_id"],
-            "part_name": stream["part_name"],
-            "supplier_name": sup_name,
-            "supplier_tier": sup_cfg["tier"],
-            "package_type": stream["pkg_type"],
-            "package_count": pkg_count,
-            "unit_weight_kg": stream["unit_weight_kg"],
-            "order_qty_kg": order_qty_kg,
-            "warehouse_cap_kg": stream["warehouse_cap_kg"],
-            "manufacturing_date": mfg_date.strftime("%Y-%m-%d"),
-            "shelf_life_days": stream["shelf_life_days"],
-            "expiry_date": expiry_date.strftime("%Y-%m-%d"),
-            "expected_lead_days": expected_lead,
-            "actual_lead_days": actual_lead,
-            "delay_days": delay_days,
-            "arrival_status": status,
-            "expected_arrival_date": exp_arrival.strftime("%Y-%m-%d"),
-            "actual_arrival_date": act_arrival.strftime("%Y-%m-%d"),
-        })
-        shp_counter += 1
+            late_bump = (0.08 if is_late_week else 0.0) + (0.07 if is_peak_month else 0.0)
+            p_early = max(0.05, sup_cfg["p_early"] - late_bump * 0.5)
+            p_ontime = max(0.15, sup_cfg["p_ontime"] - late_bump * 0.5)
 
-df = pd.DataFrame(rows)
-df.to_csv("epoxy_supply_chain_2025.csv", index=False)
+            # Keep p_early + p_ontime strictly < 1.0 so a delayed tail always remains
+            total_non_late = p_early + p_ontime
+            if total_non_late >= 0.95:
+                scale = 0.95 / total_non_late
+                p_early *= scale
+                p_ontime *= scale
 
-print("=== Arrival Status Breakdown by Supplier Tier ===")
-print(pd.crosstab(df["supplier_tier"], df["arrival_status"], normalize="index").round(3))
-print("\n=== Order Day Distribution (0=Mon .. 4=Fri) ===")
-print(df["order_day_of_week"].value_counts().sort_index())
+            roll = rng.random()
+            if roll < p_early:
+                delay_days = -float(rng.choice([0.5, 1.0, 1.5], p=[0.5, 0.35, 0.15]))
+            elif roll < p_early + p_ontime:
+                delay_days = 0.0
+            else:
+                raw_late = max(0.5, rng.exponential(scale=sup_cfg["late_scale"]))
+                delay_days = float(np.round(raw_late * 2) / 2)
+
+            actual_lead = max(1.0, expected_lead + delay_days)
+            delay_days = round(actual_lead - expected_lead, 1)
+
+            if delay_days < 0:
+                status = "Early"
+            elif delay_days == 0:
+                status = "On-Time"
+            else:
+                status = "Delayed"
+
+            pkg_low, pkg_high = stream["pkg_range"]
+            pkg_count = int(rng.integers(pkg_low, pkg_high + 1))
+            order_qty_kg = pkg_count * stream["unit_weight_kg"]
+
+            wh_cap_kg = (
+                warehouse_caps_kg[wh_id]
+                if warehouse_caps_kg is not None and wh_id in warehouse_caps_kg
+                else stream["warehouse_cap_kg"]
+            )
+
+            mfg_offset = int(rng.integers(5, 31))
+            mfg_date = dt - pd.Timedelta(days=mfg_offset)
+            expiry_date = mfg_date + pd.Timedelta(days=stream["shelf_life_days"])
+            exp_arrival = dt + pd.to_timedelta(expected_lead, unit="D")
+            act_arrival = dt + pd.to_timedelta(actual_lead, unit="D")
+
+            rows.append({
+                "shipment_id": f"SHP-{shp_counter:05d}",
+                "order_date": dt.strftime("%Y-%m-%d"),
+                "order_day_of_week": dow,
+                "is_late_week_order": is_late_week,
+                "warehouse_id": wh_id,
+                "part_id": stream["part_id"],
+                "part_name": stream["part_name"],
+                "supplier_name": sup_name,
+                "supplier_tier": sup_cfg["tier"],
+                "package_type": stream["pkg_type"],
+                "package_count": pkg_count,
+                "unit_weight_kg": stream["unit_weight_kg"],
+                "order_qty_kg": order_qty_kg,
+                "warehouse_cap_kg": wh_cap_kg,
+                "manufacturing_date": mfg_date.strftime("%Y-%m-%d"),
+                "shelf_life_days": stream["shelf_life_days"],
+                "expiry_date": expiry_date.strftime("%Y-%m-%d"),
+                "expected_lead_days": expected_lead,
+                "actual_lead_days": actual_lead,
+                "delay_days": delay_days,
+                "arrival_status": status,
+                "expected_arrival_date": exp_arrival.strftime("%Y-%m-%d"),
+                "actual_arrival_date": act_arrival.strftime("%Y-%m-%d"),
+            })
+            shp_counter += 1
+
+    df = pd.DataFrame(rows)
+
+    if output_csv is not None:
+        out_path = Path(output_csv)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(out_path, index=False)
+
+    return df
+
+
+if __name__ == "__main__":
+    base_dir = Path(__file__).resolve().parent
+    df_orders = generate_orders(
+        start_date="2025-01-01",
+        end_date="2025-12-31",
+        seed=42,
+        output_csv=base_dir / "epoxy_supply_chain_2025.csv",
+    )
+    print("=== Arrival Status Breakdown by Supplier Tier ===")
+    print(pd.crosstab(df_orders["supplier_tier"], df_orders["arrival_status"], normalize="index").round(3))
+    print("\n=== Order Day Distribution (0=Mon .. 4=Fri) ===")
+    print(df_orders["order_day_of_week"].value_counts().sort_index())

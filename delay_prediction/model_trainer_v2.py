@@ -1,41 +1,23 @@
+from pathlib import Path
 import joblib
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import mean_absolute_error, r2_score
-from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
-from pathlib import Path
 
-# data_importer
-BASE_DIR = Path(__file__).resolve().parent
-csv_path = BASE_DIR / "data_v2.csv"
-df = pd.read_csv(csv_path)
-print(df.head())
-
-# Calender converter
-order_dt = pd.to_datetime(df["order_date"])
-df["order_day_of_week"] = order_dt.dt.day_of_week
-df["order_month"] = order_dt.dt.month
-df["is_weekend_order"] = (df["order_day_of_week"] >= 5).astype(int)
-
-# Target DATA
-if "delay_days" not in df.columns:
-  df["delay_days"] = df["actual_lead_days"] - df["expected_lead_days"]
-
-#Removing Impossible to predict Extreme cases
-df = df[df["delay_days"]<=6].copy()
-
-# COLUMNS
-categorical_cols = [
+CATEGORICAL_COLS = [
     "warehouse_id",
     "part_id",
     "supplier_name",
     "supplier_tier",
     "package_type",
 ]
-numeric_cols = [
+
+NUMERIC_COLS = [
     "order_day_of_week",
     "is_late_week_order",
     "order_month",
@@ -48,66 +30,168 @@ numeric_cols = [
     "is_weekend_order",
 ]
 
-target_col = "delay_days"
+TARGET_COL = "delay_days"
 
-cat_present = [c for c in categorical_cols if c in df.columns]
-num_present = [c for c in numeric_cols if c in df.columns]
-clean_df = df[cat_present + num_present + [target_col]].dropna().copy()
 
-x = clean_df[cat_present + num_present]
-y = clean_df[target_col]
+def add_features(data: pd.DataFrame, date_format: str | None = None) -> pd.DataFrame:
+    out = data.copy()
+    if "order_date" not in out.columns:
+        raise ValueError("Missing required column: 'order_date'")
 
-# 80% training and 20% testing
-x_train, x_test, y_train, y_test = train_test_split(
-    x,
-    y,
-    test_size=0.2,
-    random_state=42,
-)
+    order_dt = pd.to_datetime(out["order_date"], format=date_format)
+    out["order_day_of_week"] = order_dt.dt.day_of_week
+    out["order_month"] = order_dt.dt.month
+    out["is_weekend_order"] = (out["order_day_of_week"] >= 5).astype(int)
 
-# Build preprocessing + Random Forest pipeline
-transformers = []
-if cat_present:
-  transformers.append(
-      ("cat", OneHotEncoder(handle_unknown="ignore"), cat_present)
-  )
+    if "is_late_week_order" not in out.columns:
+        out["is_late_week_order"] = (out["order_day_of_week"] >= 3).astype(int)
 
-transformers.append(("num", "passthrough", num_present))
+    return out
 
-# Adding everything inside the pipeline
-model = Pipeline(
-    steps=[
-        ("prep", ColumnTransformer(transformers=transformers)),
-        (
-            "rf",
-            RandomForestRegressor(
-                n_estimators=200,
-                max_depth=8,
-                min_samples_leaf=10,
-                random_state=42,
-                n_jobs=-1,
+
+def add_target(data: pd.DataFrame) -> pd.DataFrame:
+    out = data.copy()
+    if TARGET_COL not in out.columns:
+        if {"actual_lead_days", "expected_lead_days"} - set(out.columns):
+            raise ValueError(
+                "Need 'delay_days' or both 'actual_lead_days' and 'expected_lead_days'"
+            )
+        out[TARGET_COL] = out["actual_lead_days"] - out["expected_lead_days"]
+    return out
+
+
+def delay_model_trainer(
+    df: pd.DataFrame,
+    df_test: pd.DataFrame,
+    max_depth: int = 8,
+    min_samples_leaf: int = 10,
+    random_state: int = 42,
+    trim_quantiles: tuple[float, float] | None = (0.01, 0.99),
+    date_format: str | None = None,
+) -> tuple[Pipeline, dict]:
+    train_df = add_target(add_features(df, date_format=date_format))
+    test_df = add_target(add_features(df_test, date_format=date_format))
+
+    required_cols = CATEGORICAL_COLS + NUMERIC_COLS
+    missing_train = set(required_cols) - set(train_df.columns)
+    missing_test = set(required_cols) - set(test_df.columns)
+    if missing_train or missing_test:
+        raise ValueError(
+            f"Missing feature columns — train: {sorted(missing_train)}, "
+            f"test: {sorted(missing_test)}"
+        )
+
+    # Drop missing targets first so counts and quantile bounds are accurate
+    missing_target_train = int(train_df[TARGET_COL].isna().sum())
+    train_df = train_df.dropna(subset=[TARGET_COL]).copy()
+    print(f"Train rows with missing target: {missing_target_train}")
+
+    missing_target_test = int(test_df[TARGET_COL].isna().sum())
+    test_df = test_df.dropna(subset=[TARGET_COL]).copy()
+    print(f"Test rows with missing target: {missing_target_test}")
+
+    if train_df.empty:
+        raise ValueError("No training rows remaining after dropping missing targets.")
+    if test_df.empty:
+        raise ValueError("No test rows remaining after dropping missing targets.")
+
+    trim_low, trim_high = None, None
+    before_filter = len(train_df)
+
+    # Exclude only values outside [p01, p99] on training data; keep test_df untouched
+    if trim_quantiles is not None:
+        q_low, q_high = trim_quantiles
+        if not (0.0 < q_low < q_high < 1.0):
+            raise ValueError("trim_quantiles must satisfy 0 < q_low < q_high < 1")
+
+        low, high = train_df[TARGET_COL].quantile([q_low, q_high])
+        trim_low, trim_high = float(low), float(high)
+        train_df = train_df[train_df[TARGET_COL].between(low, high)].copy()
+        print(f"Kept {len(train_df)}/{before_filter} rows in [{low:.2f}, {high:.2f}]")
+
+        if train_df.empty:
+            raise ValueError(
+                "Training set became empty after quantile trimming; "
+                "widen or disable trim_quantiles."
+            )
+
+    x_train = train_df[required_cols]
+    y_train = train_df[TARGET_COL]
+    x_test = test_df[required_cols]
+    y_test = test_df[TARGET_COL]
+
+    cat_pipe = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("ohe", OneHotEncoder(handle_unknown="ignore")),
+        ]
+    )
+    num_pipe = Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+        ]
+    )
+
+    prep = ColumnTransformer(
+        transformers=[
+            ("cat", cat_pipe, CATEGORICAL_COLS),
+            ("num", num_pipe, NUMERIC_COLS),
+        ]
+    )
+
+    model = Pipeline(
+        steps=[
+            ("prep", prep),
+            (
+                "rf",
+                RandomForestRegressor(
+                    n_estimators=200,
+                    max_depth=max_depth,
+                    min_samples_leaf=min_samples_leaf,
+                    random_state=random_state,
+                    n_jobs=-1,
+                ),
             ),
-        ),
-    ]
-)
+        ]
+    )
 
-# training
-model.fit(x_train, y_train)
-preds = model.predict(x_test)
+    model.fit(x_train, y_train)
 
-# testing
-mae = mean_absolute_error(y_test, preds)
-r2 = r2_score(y_test, preds)
+    dummy = DummyRegressor(strategy="median").fit(x_train, y_train)
+    dummy_preds = dummy.predict(x_test)
 
-print(f"Test MAE: {mae:.2f} days")
-print(f"Test R²: {r2:.3f}")
+    preds = model.predict(x_test)
+    train_preds = model.predict(x_train)
 
-train_preds = model.predict(x_train)
-print(
-    f"Train MAE: {mean_absolute_error(y_train, train_preds):.3f} days | Train"
-    f" R²: {r2_score(y_train, train_preds):.3f}"
-)
+    baseline_mae = float(mean_absolute_error(y_test, dummy_preds))
+    test_mae = float(mean_absolute_error(y_test, preds))
+    test_r2 = float(r2_score(y_test, preds)) if len(y_test) >= 2 else float("nan")
+    train_mae = float(mean_absolute_error(y_train, train_preds))
+    train_r2 = float(r2_score(y_train, train_preds)) if len(y_train) >= 2 else float("nan")
 
-# Save trained model
-joblib.dump(model, "delay_model_v2.joblib")
-print("Saved trained model to delay_model_v2.joblib")
+    print(f"Baseline (train median) Test MAE: {baseline_mae:.2f} days")
+    print(f"Test MAE: {test_mae:.2f} days | Test R²: {test_r2:.3f}")
+    print(f"Train MAE: {train_mae:.3f} days | Train R²: {train_r2:.3f}")
+
+    metrics = {
+        "train_rows": int(len(x_train)),
+        "test_rows": int(len(x_test)),
+        "dropped_missing_target_train": missing_target_train,
+        "dropped_missing_target_test": missing_target_test,
+        "trim_quantiles": trim_quantiles,
+        "trim_bounds": [trim_low, trim_high] if trim_quantiles is not None else None,
+        "baseline_test_mae": round(baseline_mae, 4),
+        "test_mae": round(test_mae, 4),
+        "test_r2": None if pd.isna(test_r2) else round(test_r2, 4),
+        "train_mae": round(train_mae, 4),
+        "train_r2": None if pd.isna(train_r2) else round(train_r2, 4),
+    }
+
+    return model, metrics
+
+
+def save_model(model, location: Path | str) -> Path:
+    path = Path(location)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, path)
+    return path
