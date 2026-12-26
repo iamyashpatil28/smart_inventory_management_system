@@ -255,6 +255,13 @@ def load_weekly_demand(
 
     out = out.sort_values(["week_start", "part_id"]).reset_index(drop=True)
     as_of = parse_iso_date(as_of_date, "as_of_date") if as_of_date is not None else None
+    if as_of is not None:
+        ws_dates = pd.to_datetime(out["week_start"], errors="raise").dt.date
+        out = out[ws_dates <= as_of].reset_index(drop=True)
+        if out.empty:
+            raise ValueError(
+                f"No weekly demand rows exist on or before as_of_date={as_of.isoformat()}."
+            )
     return flag_partial_weeks(
         out,
         as_of_date=as_of,
@@ -264,6 +271,8 @@ def load_weekly_demand(
 
 def load_delay_history(
     delay_csv: Path | str = DEFAULT_DELAY_DATA_CSV,
+    *,
+    as_of_date: date | datetime | str | None = None,
 ) -> pd.DataFrame:
     """Load and validate delay_prediction/data_v2.csv."""
     path = _require_file(Path(delay_csv), "Delay history")
@@ -322,7 +331,18 @@ def load_delay_history(
             out, "actual_lead_days", "Delay history CSV", non_negative=True
         )
 
-    return out.sort_values(["order_date", "shipment_id"]).reset_index(drop=True)
+    out = out.sort_values(["order_date", "shipment_id"]).reset_index(drop=True)
+    if as_of_date is not None:
+        as_of = parse_iso_date(as_of_date, "as_of_date")
+        ord_dates = pd.to_datetime(out["order_date"], errors="raise").dt.date
+        arr_dates = pd.to_datetime(out["actual_arrival_date"], errors="raise").dt.date
+        # Strictly exclude future orders and shipments whose outcome was not yet known.
+        out = out[(ord_dates <= as_of) & (arr_dates <= as_of)].reset_index(drop=True)
+        if out.empty:
+            raise ValueError(
+                f"No completed delay shipments exist on or before as_of_date={as_of.isoformat()}."
+            )
+    return out
 
 
 def load_inputs(
@@ -342,7 +362,7 @@ def load_inputs(
         as_of_date=as_of,
         baseline_ratio_threshold=baseline_ratio_threshold,
     )
-    delay_df = load_delay_history(delay_path)
+    delay_df = load_delay_history(delay_path, as_of_date=as_of)
 
     weekly_min = str(weekly_df["week_start"].min())
     weekly_max = str(weekly_df["week_start"].max())

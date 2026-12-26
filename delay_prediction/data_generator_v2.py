@@ -1,7 +1,10 @@
+import argparse
 from pathlib import Path
 from typing import Any
 import numpy as np
 import pandas as pd
+
+BASE_DIR = Path(__file__).resolve().parent
 
 DEFAULT_STREAMS: list[dict[str, Any]] = [
     {
@@ -204,14 +207,52 @@ def generate_orders(
 
 
 if __name__ == "__main__":
-    base_dir = Path(__file__).resolve().parent
-    df_orders = generate_orders(
-        start_date="2025-01-01",
-        end_date="2025-12-31",
-        seed=42,
-        output_csv=base_dir / "epoxy_supply_chain_2025.csv",
-    )
-    print("=== Arrival Status Breakdown by Supplier Tier ===")
-    print(pd.crosstab(df_orders["supplier_tier"], df_orders["arrival_status"], normalize="index").round(3))
-    print("\n=== Order Day Distribution (0=Mon .. 4=Fri) ===")
-    print(df_orders["order_day_of_week"].value_counts().sort_index())
+    base_dir = BASE_DIR
+    parser = argparse.ArgumentParser(description="Generate synthetic delay/order history CSVs.")
+    parser.add_argument("--split", choices=("both", "train", "test", "single"), default="both")
+    parser.add_argument("--start-date", default=None)
+    parser.add_argument("--end-date", default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--test-seed", type=int, default=1042)
+    parser.add_argument("--output", default=None)
+    args = parser.parse_args()
+
+    if args.split == "both":
+        df_train = generate_orders(
+            start_date="2025-01-01",
+            end_date="2025-12-31",
+            seed=args.seed,
+            output_csv=base_dir / "delay_train_2025.csv",
+        )
+        df_test = generate_orders(
+            start_date="2026-01-01",
+            end_date="2026-12-31",
+            seed=args.test_seed,
+            output_csv=base_dir / "delay_test_2026.csv",
+        )
+        print(f"TRAIN 2025 (seed={args.seed}): {len(df_train)} rows | {df_train['order_date'].min()} .. {df_train['order_date'].max()}")
+        print(f"TEST  2026 (seed={args.test_seed}): {len(df_test)} rows | {df_test['order_date'].min()} .. {df_test['order_date'].max()}")
+    elif args.split == "train":
+        df_orders = generate_orders(
+            start_date=args.start_date or "2025-01-01",
+            end_date=args.end_date or "2025-12-31",
+            seed=args.seed,
+            output_csv=args.output or (base_dir / "delay_train_2025.csv"),
+        )
+        print(f"TRAIN: {len(df_orders)} rows | {df_orders['order_date'].min()} .. {df_orders['order_date'].max()}")
+    elif args.split == "test":
+        df_orders = generate_orders(
+            start_date=args.start_date or "2026-01-01",
+            end_date=args.end_date or "2026-12-31",
+            seed=args.test_seed,
+            output_csv=args.output or (base_dir / "delay_test_2026.csv"),
+        )
+        print(f"TEST: {len(df_orders)} rows | {df_orders['order_date'].min()} .. {df_orders['order_date'].max()}")
+    else:
+        df_orders = generate_orders(
+            start_date=args.start_date or "2025-01-01",
+            end_date=args.end_date or "2025-12-31",
+            seed=args.seed,
+            output_csv=args.output or (base_dir / "epoxy_supply_chain_2025.csv"),
+        )
+        print(f"SINGLE: {len(df_orders)} rows | {df_orders['order_date'].min()} .. {df_orders['order_date'].max()}")

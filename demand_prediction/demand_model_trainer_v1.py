@@ -175,11 +175,25 @@ def save_demand_model(model: Pipeline, out_path: Path | str) -> Path:
 
 if __name__ == "__main__":
     base_dir = Path(__file__).resolve().parent
-    df_weekly = pd.read_csv(base_dir / "weekly_chemical_demand_spikes.csv")
-    print(df_weekly.head())
+    train_path = base_dir / "weekly_demand_train_2025.csv"
+    test_path = base_dir / "weekly_demand_test_2026.csv"
+    df_train = pd.read_csv(train_path)
+    df_test = pd.read_csv(test_path)
 
-    model, metrics, per_chemical = train_demand_model(df_weekly)
+    train_max = pd.to_datetime(df_train["week_start"]).max()
+    test_min = pd.to_datetime(df_test["week_start"]).min()
+    if train_max > pd.Timestamp("2025-12-31"):
+        raise ValueError(f"Demand train file contains post-2025 week_start: {train_max.date()}")
+    if test_min < pd.Timestamp("2025-12-29"):
+        raise ValueError(f"Demand test file contains unexpected pre-2026 week_start: {test_min.date()}")
+
+    print(f"Train rows: {len(df_train)} ({df_train['week_start'].min()} .. {df_train['week_start'].max()})")
+    print(f"Test  rows: {len(df_test)} ({df_test['week_start'].min()} .. {df_test['week_start'].max()})")
+
+    model, metrics, per_chemical = train_demand_model(df_train, df_test=df_test)
     save_demand_model(model, base_dir / "demand_model_v1.joblib")
 
-    print("\n=== Per-Chemical Test Error ===")
+    print("\n=== Demand Metrics (2025 Train -> 2026 Out-of-Time Test) ===")
+    print(metrics)
+    print("\n=== Per-Chemical 2026 Test Error ===")
     print(per_chemical)

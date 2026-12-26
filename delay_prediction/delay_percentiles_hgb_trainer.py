@@ -220,18 +220,20 @@ def save_bundle(bundle: dict[str, Any], out_path: Path | str) -> Path:
 
 if __name__ == "__main__":
     base_dir = Path(__file__).resolve().parent
-    csv_path = base_dir / "data_v2.csv"
-    df_all = (
-        pd.read_csv(csv_path)
-        .assign(_order_dt=lambda d: pd.to_datetime(d["order_date"]))
-        .sort_values("_order_dt")
-        .drop(columns=["_order_dt"])
-        .reset_index(drop=True)
-    )
-    split_idx = int(len(df_all) * 0.8)
-    bundle, metrics = delay_percentile_trainer(
-        df_all.iloc[:split_idx],
-        df_all.iloc[split_idx:],
-    )
+    df_train = pd.read_csv(base_dir / "delay_train_2025.csv")
+    df_test = pd.read_csv(base_dir / "delay_test_2026.csv")
+
+    train_max = pd.to_datetime(df_train["order_date"]).max()
+    test_min = pd.to_datetime(df_test["order_date"]).min()
+    if train_max > pd.Timestamp("2025-12-31"):
+        raise ValueError(f"Quantile train file contains post-2025 order_date: {train_max.date()}")
+    if test_min < pd.Timestamp("2026-01-01"):
+        raise ValueError(f"Quantile test file contains pre-2026 order_date: {test_min.date()}")
+
+    print(f"Train rows: {len(df_train)} ({df_train['order_date'].min()} .. {df_train['order_date'].max()})")
+    print(f"Test  rows: {len(df_test)} ({df_test['order_date'].min()} .. {df_test['order_date'].max()})")
+
+    bundle, metrics = delay_percentile_trainer(df_train, df_test)
     save_bundle(bundle, base_dir / "delay_percentiles_hgb.joblib")
+    print("\n=== Quantile Delay Metrics (2025 Train -> 2026 Out-of-Time Test) ===")
     print(metrics)

@@ -195,3 +195,25 @@ def save_model(model, location: Path | str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, path)
     return path
+
+
+if __name__ == "__main__":
+    base_dir = Path(__file__).resolve().parent
+    df_train = pd.read_csv(base_dir / "delay_train_2025.csv")
+    df_test = pd.read_csv(base_dir / "delay_test_2026.csv")
+
+    train_max = pd.to_datetime(df_train["order_date"]).max()
+    test_min = pd.to_datetime(df_test["order_date"]).min()
+    if train_max > pd.Timestamp("2025-12-31"):
+        raise ValueError(f"Delay train file contains post-2025 order_date: {train_max.date()}")
+    if test_min < pd.Timestamp("2026-01-01"):
+        raise ValueError(f"Delay test file contains pre-2026 order_date: {test_min.date()}")
+
+    print(f"Train rows: {len(df_train)} ({df_train['order_date'].min()} .. {df_train['order_date'].max()})")
+    print(f"Test  rows: {len(df_test)} ({df_test['order_date'].min()} .. {df_test['order_date'].max()})")
+
+    model, metrics = delay_model_trainer(df_train, df_test)
+    out_path = save_model(model, base_dir / "delay_model_v2.joblib")
+    print(f"Saved {out_path.name}")
+    print("\n=== Point Delay Metrics (2025 Train -> 2026 Out-of-Time Test) ===")
+    print(metrics)

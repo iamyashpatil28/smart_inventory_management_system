@@ -152,16 +152,14 @@ def build_limits(
 
     if as_of_date is not None:
         ws_dt = pd.to_datetime(work["week_start"], errors="raise").dt.date
-        # Use weeks fully completed on or before as_of_date to avoid future lookahead.
+        # Strictly exclude weeks not yet completed on or before as_of_date (zero lookahead).
         completed_mask = ws_dt.map(lambda d: (d + timedelta(days=6)) <= as_of_date)
         completed = work[completed_mask].copy()
         if completed.empty:
-            warnings.append(
-                f"No complete weeks end on or before {as_of_date.isoformat()}; "
-                "using available weekly rows instead."
+            raise ValueError(
+                f"No completed weeks end on or before as_of_date={as_of_date.isoformat()}."
             )
-        else:
-            work = completed
+        work = completed
 
     work = work.sort_values(["part_id", "week_start"]).reset_index(drop=True)
     tail = work.groupby("part_id", sort=True).tail(window_weeks).copy()
@@ -222,12 +220,15 @@ def build_supply_profiles(
     *,
     part_id_map: dict[str, str] | None = None,
     borrowed_parts: set[str] | frozenset[str] | None = None,
+    as_of_date: date | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build supplier profiles keyed by master demand part_id.
 
     Includes per-tier empirical stats (supplier_name, expected_lead_days,
     delay_std_days, empirical delay percentiles) plus MOQ proxy, pack_kg,
     typical_order_kg, shelf_life_days, and borrowed-part mappings.
+    When as_of_date is given, strictly filters to shipments ordered AND
+    physically arrived on or before as_of_date to prevent lookahead leakage.
     """
     mapping_mod = _load_repo_code_module("product_id_mapping")
     active_map = dict(part_id_map if part_id_map is not None else mapping_mod.PART_ID_MAP)
@@ -235,21 +236,36 @@ def build_supply_profiles(
         borrowed_parts if borrowed_parts is not None else mapping_mod.BORROWED_PARTS
     )
 
+    if as_of_date is not None:
+        ord_dates = pd.to_datetime(delay_df["order_date"], errors="raise").dt.date
+        arr_dates = pd.to_datetime(delay_df["actual_arrival_date"], errors="raise").dt.date
+        hist = delay_df[(ord_dates <= as_of_date) & (arr_dates <= as_of_date)].copy()
+        if hist.empty:
+            raise ValueError(
+                f"No completed supplier shipments exist on or before as_of_date={as_of_date.isoformat()}."
+            )
+    else:
+        hist = delay_df
+
     if weekly_df is not None:
         unmapped = sorted(set(weekly_df["part_id"].unique()).difference(active_map.keys()))
         if unmapped:
             raise ValueError(f"Master part_id(s) missing from PART_ID_MAP: {unmapped}")
 
-    available_delay_parts = set(delay_df["part_id"].unique())
+    available_delay_parts = set(hist["part_id"].unique())
     missing_delay_parts = sorted(set(active_map.values()).difference(available_delay_parts))
     if missing_delay_parts:
+        cutoff_msg = (
+            f" on or before as_of_date={as_of_date.isoformat()}" if as_of_date is not None else ""
+        )
         raise ValueError(
-            f"Delay history CSV is missing mapped delay_part_id(s): {missing_delay_parts}"
+            f"Delay history CSV is missing mapped delay_part_id(s){cutoff_msg}: "
+            f"{missing_delay_parts}"
         )
 
     profiles: dict[str, dict[str, Any]] = {}
     for master_part_id, delay_part_id in active_map.items():
-        part_hist = delay_df[delay_df["part_id"] == delay_part_id]
+        part_hist = hist[hist["part_id"] == delay_part_id]
         pack_kg = float(_mode_value(part_hist["unit_weight_kg"]))
         package_type = str(_mode_value(part_hist["package_type"]))
         shelf_life_days = int(round(float(_mode_value(part_hist["shelf_life_days"]))))
@@ -384,6 +400,7 @@ def build_context(
     supply_profiles = build_supply_profiles(
         csv_inputs.delay_df,
         weekly_df=csv_inputs.weekly_df,
+        as_of_date=effective_as_of,
     )
     state = build_initial_state(
         limits,
