@@ -15,7 +15,9 @@ Features:
 from __future__ import annotations
 
 import argparse
+import csv
 import importlib.util
+import json
 import math
 import sys
 import sysconfig
@@ -48,10 +50,57 @@ def ensure_stdlib_code_unshadowed() -> None:
     spec.loader.exec_module(stdlib_mod)
 
 
+def load_overrides(overrides_path: Path | str) -> dict[str, dict[str, Any]]:
+    """Load and validate per-SKU PO review override JSON."""
+    path = Path(overrides_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Overrides file not found: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Overrides JSON must be an object: {path}")
+
+    allowed_keys = {"order_qty_kg", "deadband_days", "supplier_tier"}
+    unknown = sorted(set(payload.keys()).difference(allowed_keys))
+    if unknown:
+        raise ValueError(f"Unknown override section(s) {unknown}; allowed: {sorted(allowed_keys)}")
+
+    order_ov = dict(payload.get("order_qty_kg") or {})
+    for pid, val in order_ov.items():
+        fval = float(val)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"order_qty_kg override for {pid!r} must be finite and >= 0.")
+        order_ov[pid] = fval
+
+    db_ov = dict(payload.get("deadband_days") or {})
+    for pid, val in db_ov.items():
+        fval = float(val)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"deadband_days override for {pid!r} must be finite and >= 0.")
+        db_ov[pid] = fval
+
+    tier_ov = dict(payload.get("supplier_tier") or {})
+    for pid, tier in tier_ov.items():
+        if tier not in ("Primary", "Backup"):
+            raise ValueError(
+                f"supplier_tier override for {pid!r} must be 'Primary' or 'Backup', got {tier!r}."
+            )
+
+    return {
+        "order_qty_kg": order_ov,
+        "deadband_days": db_ov,
+        "supplier_tier": tier_ov,
+    }
+
+
 def _run_smoke_test(
     state: dict[str, Any],
     forecasts: dict[str, dict[str, Any]],
     run_date: date,
+    *,
+    enable_reuse: bool = True,
+    order_qty_overrides: dict[str, float] | None = None,
+    run_key: str | None = None,
+    allow_duplicate_day: bool = False,
 ) -> dict[str, Any]:
     """Verify full Stage 5 contract in memory, including ETA != receipt guard."""
     import loop_stage
@@ -86,15 +135,27 @@ def _run_smoke_test(
         forecasts,
         demand_by_part=demand_day0,
         leftovers_by_part={first_pid: [(10.0, 1), (5.0, 3)]},
+        enable_reuse=enable_reuse,
+        order_qty_overrides=order_qty_overrides,
+        run_key=run_key,
+        allow_duplicate_day=allow_duplicate_day,
     )
 
     first_row = next(r for r in day0["products"] if r["part_id"] == first_pid)
     assert any(bid == f"{first_pid}-SEED-EXP" for bid, _ in first_row["expired"]), (
         "Smoke test failed: expired seed batch was not written off."
     )
-    assert first_row["reused_by_grade"].get(1) == 50.0, (
-        "Smoke test failed: Grade 1 leftover was not consumed first."
-    )
+    if enable_reuse:
+        assert first_row["reused_by_grade"].get(1) == 50.0, (
+            "Smoke test failed: Grade 1 leftover was not consumed first."
+        )
+    else:
+        assert first_row["reused_by_grade"] == {}, (
+            "Smoke test failed: reuse bins were consumed while enable_reuse=False."
+        )
+        assert first_row["bins_snapshot"][1] == 60.0, (
+            "Smoke test failed: leftover logging did not persist Grade 1 while reuse disabled."
+        )
     assert first_row["bins_snapshot"][3] == 45.0, (
         "Smoke test failed: Grade 3 leftover must not be consumed."
     )
@@ -181,6 +242,169 @@ def _run_smoke_test(
     }
 
 
+def export_run_artifacts(
+    result: dict[str, Any],
+    output_dir: Path | str,
+) -> dict[str, str]:
+    """Write inputs.json, predictions.csv, decisions.csv, and summary.json."""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    inputs_path = out / "inputs.json"
+    predictions_path = out / "predictions.csv"
+    decisions_path = out / "decisions.csv"
+    summary_path = out / "summary.json"
+
+    partial_records = (
+        result["partial_weeks"].to_dict(orient="records")
+        if hasattr(result.get("partial_weeks"), "to_dict")
+        else []
+    )
+    inputs_payload = {
+        "run_date": result["run_date"],
+        "run_key": result.get("run_key"),
+        "supplier_tier": result["supplier_tier"],
+        "lead_sigma": result["lead_sigma"],
+        "limits_window": result["limits_window"],
+        "enable_reuse": result["enable_reuse"],
+        "supply_profiles_source": result["supply_profiles_source"],
+        "overrides": result.get("overrides"),
+        "inputs_summary": result["inputs_summary"],
+        "context_warnings": result["context_warnings"],
+        "partial_weeks": partial_records,
+    }
+    inputs_path.write_text(json.dumps(inputs_payload, indent=2, default=str), encoding="utf-8")
+
+    # predictions.csv
+    pred_rows = [
+        {"part_id": pid, **fc}
+        for pid, fc in sorted(result["forecasts"].items())
+    ]
+    if pred_rows:
+        with predictions_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(pred_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(pred_rows)
+
+    # decisions.csv + aggregate totals
+    decision_rows: list[dict[str, Any]] = []
+    total_demand = 0.0
+    total_reused = 0.0
+    total_issued = 0.0
+    total_short = 0.0
+    total_expired_kg = 0.0
+    total_expired_batches = 0
+    total_at_risk_batches = 0
+    total_orders = 0
+    total_order_kg = 0.0
+    total_received = 0
+
+    for row in result["day_result"]["products"]:
+        reused_kg = round(sum(float(v) for v in row["reused_by_grade"].values()), 2)
+        fefo_issued_kg = round(sum(float(q) for _, q in row["fefo_picks"]), 2)
+        expired_kg = round(sum(float(q) for _, q in row["expired"]), 2)
+        expired_count = len(row["expired"])
+        at_risk_count = len(row["at_risk_batches"])
+        received_count = len(row["received"])
+
+        total_demand += float(row["demand_need_kg"])
+        total_reused += reused_kg
+        total_issued += fefo_issued_kg
+        total_short += float(row["short_kg"])
+        total_expired_kg += expired_kg
+        total_expired_batches += expired_count
+        total_at_risk_batches += at_risk_count
+        total_received += received_count
+        if row["placed_batch_id"] is not None:
+            total_orders += 1
+        total_order_kg += float(row["order_kg"])
+
+        decision_rows.append({
+            "date": result["day_result"]["date"],
+            "part_id": row["part_id"],
+            "warehouse_id": row["warehouse_id"],
+            "demand_need_kg": row["demand_need_kg"],
+            "reuse_enabled": row["reuse_enabled"],
+            "reused_kg": reused_kg,
+            "fefo_issued_kg": fefo_issued_kg,
+            "short_kg": row["short_kg"],
+            "expired_kg": expired_kg,
+            "expired_batch_count": expired_count,
+            "at_risk_batch_count": at_risk_count,
+            "received_batch_count": received_count,
+            "on_hand_kg": row["on_hand_kg"],
+            "incoming_before_order_kg": row["incoming_before_order_kg"],
+            "position_kg": row["position_kg"],
+            "reorder_point_kg": row["reorder_point_kg"],
+            "safety_stock_kg": row["safety_stock_kg"],
+            "lead_time_days": row["lead_time_days"],
+            "lead_time_std_days": row["lead_time_std_days"],
+            "lead_sigma_source": row["lead_sigma_source"],
+            "supplier_tier": row.get("supplier_tier", result["supplier_tier"]),
+            "tier_overridden": row.get("tier_overridden", False),
+            "recommended_order_kg": row.get("recommended_order_kg", row["order_kg"]),
+            "order_overridden": row.get("order_overridden", False),
+            "order_kg": row["order_kg"],
+            "placed_batch_id": row["placed_batch_id"] or "",
+            "predicted_eta_date": row["predicted_eta_date"] or "",
+            "order_note": row["order_note"],
+            "free_space_before_kg": row["free_space_before_kg"],
+            "free_space_after_kg": row["free_space_after_kg"],
+            "headroom_after_kg": row["headroom_after_kg"],
+            "days_to_expiry": row["days_to_expiry"],
+        })
+
+    if decision_rows:
+        with decisions_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(decision_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(decision_rows)
+
+    smoke_summary = None
+    if result.get("smoke_test") is not None:
+        smoke_summary = {
+            k: v for k, v in result["smoke_test"].items() if k != "day0_result"
+        }
+
+    summary_payload = {
+        "run_date": result["run_date"],
+        "run_key": result.get("run_key"),
+        "supplier_tier": result["supplier_tier"],
+        "lead_sigma": result["lead_sigma"],
+        "limits_window": result["limits_window"],
+        "enable_reuse": result["enable_reuse"],
+        "supply_profiles_source": result["supply_profiles_source"],
+        "totals": {
+            "total_demand_need_kg": round(total_demand, 2),
+            "total_reused_kg": round(total_reused, 2),
+            "total_fefo_issued_kg": round(total_issued, 2),
+            "total_short_kg": round(total_short, 2),
+            "total_expired_kg": round(total_expired_kg, 2),
+            "total_expired_batches": total_expired_batches,
+            "total_at_risk_batches": total_at_risk_batches,
+            "total_received_batches": total_received,
+            "total_orders_placed": total_orders,
+            "total_orders_overridden": sum(
+                1 for r in result["day_result"]["products"] if r.get("order_overridden")
+            ),
+            "total_tiers_overridden": sum(
+                1 for r in result["day_result"]["products"] if r.get("tier_overridden")
+            ),
+            "total_order_kg": round(total_order_kg, 2),
+        },
+        "warehouses": result["day_result"]["warehouses"],
+        "smoke_test": smoke_summary,
+    }
+    summary_path.write_text(json.dumps(summary_payload, indent=2, default=str), encoding="utf-8")
+
+    return {
+        "inputs_json": str(inputs_path),
+        "predictions_csv": str(predictions_path),
+        "decisions_csv": str(decisions_path),
+        "summary_json": str(summary_path),
+    }
+
+
 def run_pipeline(
     *,
     as_of_date: str | date | None = None,
@@ -188,8 +412,17 @@ def run_pipeline(
     lead_sigma: str = "historical",
     limits_window: str = "12w",
     smoke_test: bool = False,
+    enable_reuse: bool = True,
+    supply_profiles_path: Path | str | None = None,
+    output_dir: Path | str | None = None,
     weekly_csv: Path | str | None = None,
     delay_csv: Path | str | None = None,
+    parts_csv: Path | str | None = None,
+    overrides: dict[str, dict[str, Any]] | None = None,
+    overrides_path: Path | str | None = None,
+    run_state_path: Path | str | None = None,
+    run_key: str | None = None,
+    allow_duplicate_day: bool = False,
     z: float = 1.65,
     review_days: int = 1,
 ) -> dict[str, Any]:
@@ -208,12 +441,48 @@ def run_pipeline(
         else date.today()
     )
 
-    # Stage 1 — CSV Inputs
+    if run_state_path is not None:
+        loop_stage.check_run_ledger(
+            run_state_path,
+            run_date,
+            run_key=run_key,
+            allow_duplicate_day=allow_duplicate_day,
+        )
+
+    effective_overrides: dict[str, dict[str, Any]] = {
+        "order_qty_kg": {},
+        "deadband_days": {},
+        "supplier_tier": {},
+    }
+    if overrides_path is not None:
+        effective_overrides = load_overrides(overrides_path)
+    elif overrides is not None:
+        for section in ("order_qty_kg", "deadband_days", "supplier_tier"):
+            if section in overrides and overrides[section] is not None:
+                effective_overrides[section] = dict(overrides[section])
+
+    # Stage 1 — CSV Inputs (including optional parts-list validation)
     inputs = csv_input.load_inputs(
         weekly_csv=weekly_csv,
         delay_csv=delay_csv,
+        parts_csv=parts_csv,
         as_of_date=run_date,
     )
+
+    # Use persisted training-only supply profiles when explicitly given, or by default
+    # when the artifact exists and respects as_of_date (otherwise compute live).
+    effective_profiles_path: Path | str | None = supply_profiles_path
+    profile_fallback_note: str | None = None
+    if effective_profiles_path is None:
+        default_art = context_builder.DEFAULT_SUPPLY_PROFILES_ARTIFACT
+        if default_art.exists():
+            try:
+                context_builder.load_supply_profiles(default_art, as_of_date=run_date)
+                effective_profiles_path = default_art
+            except ValueError as exc:
+                profile_fallback_note = (
+                    f"Skipped default supply profiles artifact ({exc}); computing live."
+                )
 
     # Stage 2 — Context Builders
     ctx = context_builder.build_context(
@@ -221,7 +490,10 @@ def run_pipeline(
         limits_window=limits_window,
         exclude_partial_weeks=True,
         as_of_date=run_date,
+        supply_profiles_path=effective_profiles_path,
     )
+    if profile_fallback_note:
+        ctx.warnings.append(profile_fallback_note)
 
     # Stage 3 — ML Inference (lazy-loaded models, strict index & _part_id alignment)
     demand_in = fusion.build_demand_input_rows(run_date, ctx.limits, ctx.state["products"])
@@ -230,10 +502,14 @@ def run_pipeline(
         ctx.state["products"],
         ctx.supply_profiles,
         supplier_tier=supplier_tier,
+        tier_by_part=effective_overrides["supplier_tier"] or None,
     )
 
     demand_preds = ml_interface.predict_demand(demand_in)
-    delay_point_preds = ml_interface.predict_delay_point(delay_in)
+    delay_point_preds = ml_interface.predict_delay_point(
+        delay_in,
+        deadband_by_part=effective_overrides["deadband_days"] or None,
+    )
     delay_quantile_preds = ml_interface.predict_delay_quantiles(delay_in)
 
     # Stage 4 — Fusion
@@ -246,6 +522,7 @@ def run_pipeline(
         delay_quantile_preds,
         ctx.supply_profiles,
         supplier_tier=supplier_tier,
+        tier_by_part=effective_overrides["supplier_tier"] or None,
         lead_sigma=lead_sigma,
     )
     for pid, fc in forecasts.items():
@@ -257,7 +534,15 @@ def run_pipeline(
     # Stage 5 — Daily Loop (or smoke test)
     smoke_report: dict[str, Any] | None = None
     if smoke_test:
-        smoke_report = _run_smoke_test(ctx.state, forecasts, run_date)
+        smoke_report = _run_smoke_test(
+            ctx.state,
+            forecasts,
+            run_date,
+            enable_reuse=enable_reuse,
+            order_qty_overrides=effective_overrides["order_qty_kg"] or None,
+            run_key=run_key,
+            allow_duplicate_day=allow_duplicate_day,
+        )
         day_result = smoke_report["day0_result"]
     else:
         demand_today = {
@@ -270,13 +555,21 @@ def run_pipeline(
             demand_by_part=demand_today,
             z=z,
             review_days=review_days,
+            enable_reuse=enable_reuse,
+            order_qty_overrides=effective_overrides["order_qty_kg"] or None,
+            run_key=run_key,
+            allow_duplicate_day=allow_duplicate_day,
         )
 
-    return {
+    result = {
         "run_date": run_date.isoformat(),
+        "run_key": run_key,
         "supplier_tier": supplier_tier,
         "lead_sigma": lead_sigma,
         "limits_window": ctx.limits_window,
+        "enable_reuse": bool(enable_reuse),
+        "supply_profiles_source": ctx.supply_profiles_source,
+        "overrides": effective_overrides,
         "inputs_summary": inputs.summary,
         "context_warnings": ctx.warnings,
         "partial_weeks": inputs.partial_weeks,
@@ -286,19 +579,40 @@ def run_pipeline(
         "day_result": day_result,
         "smoke_test": smoke_report,
         "state": ctx.state,
+        "exported_files": None,
     }
+    if output_dir is not None:
+        result["exported_files"] = export_run_artifacts(result, output_dir)
+    if run_state_path is not None:
+        loop_stage.record_run_in_ledger(
+            run_state_path,
+            run_date,
+            run_key=run_key,
+            allow_duplicate_day=allow_duplicate_day,
+            metadata={
+                "supplier_tier": supplier_tier,
+                "lead_sigma": lead_sigma,
+                "limits_window": ctx.limits_window,
+                "orders_placed": sum(
+                    1 for r in day_result["products"] if r["placed_batch_id"]
+                ),
+            },
+        )
+    return result
 
 
 def _print_summary(result: dict[str, Any]) -> None:
     print(
         f"=== Pipeline Run | date={result['run_date']} | tier={result['supplier_tier']} "
-        f"| lead_sigma={result['lead_sigma']} | limits={result['limits_window']} ==="
+        f"| lead_sigma={result['lead_sigma']} | limits={result['limits_window']} "
+        f"| reuse={'on' if result['enable_reuse'] else 'off'} ==="
     )
     s = result["inputs_summary"]
     print(
         f"Stage 1: weekly={s['weekly_rows']} rows ({s['weekly_date_range'][0]}..{s['weekly_date_range'][1]}), "
         f"partial_weeks={s['partial_week_dates']}, delay={s['delay_rows']} rows"
     )
+    print(f"Stage 2: supply_profiles={result['supply_profiles_source']}")
     for w in result["context_warnings"]:
         print(f"  [note] {w}")
 
@@ -333,6 +647,10 @@ def _print_summary(result: dict[str, Any]) -> None:
             f"| dup_confirm_rejected={st['duplicate_confirm_rejected']} "
             f"| unique_batch_ids={st['total_unique_batch_ids']}"
         )
+    if result.get("exported_files"):
+        print("\nExported Artifacts:")
+        for key, path in result["exported_files"].items():
+            print(f"  {key}: {path}")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -367,6 +685,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Rolling complete-week window for X/Y limits (default: 12w).",
     )
     parser.add_argument(
+        "--no-reuse",
+        dest="no_reuse",
+        action="store_true",
+        help="Disable Grade 1/2 reuse-bin consumption (leftover logging remains active).",
+    )
+    parser.add_argument(
+        "--supply-profiles",
+        dest="supply_profiles_path",
+        default=None,
+        help="Path to persisted versioned supply profiles JSON artifact.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        dest="output_dir",
+        default=None,
+        help="Directory to write inputs.json, predictions.csv, decisions.csv, and summary.json.",
+    )
+    parser.add_argument(
+        "--parts-csv",
+        dest="parts_csv",
+        default=None,
+        help="Optional uploaded parts-list CSV to validate against weekly/delay inputs.",
+    )
+    parser.add_argument(
+        "--overrides",
+        dest="overrides_path",
+        default=None,
+        help="Optional JSON file with per-SKU order_qty_kg, deadband_days, and supplier_tier overrides.",
+    )
+    parser.add_argument(
+        "--run-state",
+        dest="run_state_path",
+        default=None,
+        help="Optional JSON ledger file to block duplicate-day / duplicate-run-key executions.",
+    )
+    parser.add_argument(
+        "--run-key",
+        dest="run_key",
+        default=None,
+        help="Optional idempotency key recorded in state and JSON run ledger.",
+    )
+    parser.add_argument(
+        "--allow-duplicate-day",
+        dest="allow_duplicate_day",
+        action="store_true",
+        help="Explicitly allow re-running a date already recorded in state/ledger.",
+    )
+    parser.add_argument(
         "--smoke-test",
         dest="smoke_test",
         action="store_true",
@@ -385,6 +751,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         lead_sigma=args.lead_sigma,
         limits_window=args.limits_window,
         smoke_test=args.smoke_test,
+        enable_reuse=not args.no_reuse,
+        supply_profiles_path=args.supply_profiles_path,
+        output_dir=args.output_dir,
+        parts_csv=args.parts_csv,
+        overrides_path=args.overrides_path,
+        run_state_path=args.run_state_path,
+        run_key=args.run_key,
+        allow_duplicate_day=args.allow_duplicate_day,
     )
     _print_summary(result)
     return 0

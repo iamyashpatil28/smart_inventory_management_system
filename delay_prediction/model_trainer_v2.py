@@ -1,11 +1,12 @@
 from pathlib import Path
+import sys
 import joblib
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
@@ -164,14 +165,23 @@ def delay_model_trainer(
     train_preds = model.predict(x_train)
 
     baseline_mae = float(mean_absolute_error(y_test, dummy_preds))
+    baseline_rmse = float(root_mean_squared_error(y_test, dummy_preds))
     test_mae = float(mean_absolute_error(y_test, preds))
+    test_rmse = float(root_mean_squared_error(y_test, preds))
     test_r2 = float(r2_score(y_test, preds)) if len(y_test) >= 2 else float("nan")
     train_mae = float(mean_absolute_error(y_train, train_preds))
+    train_rmse = float(root_mean_squared_error(y_train, train_preds))
     train_r2 = float(r2_score(y_train, train_preds)) if len(y_train) >= 2 else float("nan")
 
-    print(f"Baseline (train median) Test MAE: {baseline_mae:.2f} days")
-    print(f"Test MAE: {test_mae:.2f} days | Test R²: {test_r2:.3f}")
-    print(f"Train MAE: {train_mae:.3f} days | Train R²: {train_r2:.3f}")
+    print(
+        f"Baseline (train median) Test MAE: {baseline_mae:.2f} days | "
+        f"Test RMSE: {baseline_rmse:.2f} days"
+    )
+    print(f"Test MAE: {test_mae:.2f} days | Test RMSE: {test_rmse:.2f} days | Test R²: {test_r2:.3f}")
+    print(
+        f"Train MAE: {train_mae:.3f} days | Train RMSE: {train_rmse:.3f} days | "
+        f"Train R²: {train_r2:.3f}"
+    )
 
     metrics = {
         "train_rows": int(len(x_train)),
@@ -181,9 +191,12 @@ def delay_model_trainer(
         "trim_quantiles": trim_quantiles,
         "trim_bounds": [trim_low, trim_high] if trim_quantiles is not None else None,
         "baseline_test_mae": round(baseline_mae, 4),
+        "baseline_test_rmse": round(baseline_rmse, 4),
         "test_mae": round(test_mae, 4),
+        "test_rmse": round(test_rmse, 4),
         "test_r2": None if pd.isna(test_r2) else round(test_r2, 4),
         "train_mae": round(train_mae, 4),
+        "train_rmse": round(train_rmse, 4),
         "train_r2": None if pd.isna(train_r2) else round(train_r2, 4),
     }
 
@@ -215,5 +228,28 @@ if __name__ == "__main__":
     model, metrics = delay_model_trainer(df_train, df_test)
     out_path = save_model(model, base_dir / "delay_model_v2.joblib")
     print(f"Saved {out_path.name}")
+
+    # Persist training-only supplier lookup artifact (no 2026 rows touched).
+    repo_root = str(base_dir.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    import context_builder
+
+    profiles = context_builder.build_supply_profiles(df_train)
+    profiles_path = base_dir / "artifacts" / "supply_profiles_v1_2025.json"
+    context_builder.save_supply_profiles(
+        profiles,
+        profiles_path,
+        metadata={
+            "version": "v1_2025",
+            "source_csv": "delay_train_2025.csv",
+            "n_rows": int(len(df_train)),
+            "data_min_order_date": str(df_train["order_date"].min()),
+            "data_max_order_date": str(df_train["order_date"].max()),
+            "data_max_actual_arrival_date": str(df_train["actual_arrival_date"].max()),
+            "trim_bounds": metrics["trim_bounds"],
+        },
+    )
+    print(f"Saved lookup artifact {profiles_path.relative_to(base_dir.parent)}")
     print("\n=== Point Delay Metrics (2025 Train -> 2026 Out-of-Time Test) ===")
     print(metrics)

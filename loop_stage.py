@@ -12,6 +12,8 @@ ETA dates as proof of physical receipt. Zero import-time I/O.
 from __future__ import annotations
 
 import importlib.util
+import json
+import math
 import sys
 import types
 from datetime import date, datetime, timedelta
@@ -133,6 +135,77 @@ def confirm_arrival(
     return arrival
 
 
+def load_run_ledger(ledger_path: Path | str) -> dict[str, Any]:
+    """Load the JSON duplicate-day / run-key ledger (empty structure if absent)."""
+    path = Path(ledger_path)
+    if not path.exists():
+        return {"completed_dates": [], "completed_run_keys": [], "runs": []}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Invalid run ledger format: {path}")
+    return {
+        "completed_dates": list(payload.get("completed_dates", [])),
+        "completed_run_keys": list(payload.get("completed_run_keys", [])),
+        "runs": list(payload.get("runs", [])),
+    }
+
+
+def check_run_ledger(
+    ledger_path: Path | str,
+    run_date: date | datetime | str,
+    *,
+    run_key: str | None = None,
+    allow_duplicate_day: bool = False,
+) -> dict[str, Any]:
+    """Validate that run_date / run_key has not already executed in the JSON ledger."""
+    date_str = _as_date(run_date, "run_date").isoformat()
+    ledger = load_run_ledger(ledger_path)
+    if not allow_duplicate_day and date_str in ledger["completed_dates"]:
+        raise ValueError(
+            f"Duplicate day run blocked by ledger {ledger_path}: "
+            f"{date_str} was already executed."
+        )
+    if run_key is not None and run_key in ledger["completed_run_keys"]:
+        raise ValueError(
+            f"Duplicate run_key blocked by ledger {ledger_path}: "
+            f"{run_key!r} was already executed."
+        )
+    return ledger
+
+
+def record_run_in_ledger(
+    ledger_path: Path | str,
+    run_date: date | datetime | str,
+    *,
+    run_key: str | None = None,
+    allow_duplicate_day: bool = False,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record a completed run atomically in the JSON ledger (rejecting duplicates)."""
+    date_str = _as_date(run_date, "run_date").isoformat()
+    ledger = check_run_ledger(
+        ledger_path,
+        date_str,
+        run_key=run_key,
+        allow_duplicate_day=allow_duplicate_day,
+    )
+    if date_str not in ledger["completed_dates"]:
+        ledger["completed_dates"].append(date_str)
+    if run_key is not None and run_key not in ledger["completed_run_keys"]:
+        ledger["completed_run_keys"].append(run_key)
+    entry: dict[str, Any] = {"date": date_str, "run_key": run_key}
+    if metadata:
+        entry.update(metadata)
+    ledger["runs"].append(entry)
+
+    path = Path(ledger_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(ledger, indent=2, default=str), encoding="utf-8")
+    tmp_path.replace(path)
+    return ledger
+
+
 def run_day(
     state: dict[str, Any],
     today: date | datetime | str,
@@ -144,6 +217,10 @@ def run_day(
     review_days: int = 1,
     at_risk_days: int = 5,
     auto_place_orders: bool = True,
+    enable_reuse: bool = True,
+    order_qty_overrides: dict[str, float] | None = None,
+    run_key: str | None = None,
+    allow_duplicate_day: bool = False,
 ) -> dict[str, Any]:
     """Execute one daily simulation step in memory.
 
@@ -155,6 +232,26 @@ def run_day(
       5. order_quantity + shared warehouse space_check (order_quantity.order_quantity)
     """
     today_d = _as_date(today, "today")
+    date_str = today_d.isoformat()
+
+    # Duplicate-day / run-key guard checked BEFORE mutating any state.
+    completed_dates = state.setdefault("completed_dates", set())
+    completed_run_keys = state.setdefault("completed_run_keys", set())
+    if not allow_duplicate_day and date_str in completed_dates:
+        raise ValueError(
+            f"Duplicate day run blocked: {date_str} has already been executed in state."
+        )
+    if run_key is not None and run_key in completed_run_keys:
+        raise ValueError(
+            f"Duplicate run_key blocked: {run_key!r} has already been executed in state."
+        )
+    if order_qty_overrides is not None:
+        for ov_pid, ov_qty in order_qty_overrides.items():
+            fqty = float(ov_qty)
+            if not math.isfinite(fqty) or fqty < 0.0:
+                raise ValueError(
+                    f"order_qty_overrides[{ov_pid!r}] must be finite and >= 0, got {ov_qty!r}."
+                )
 
     receiving_mod = _load_repo_code_module("receiving")
     expiry_mod = _load_repo_code_module("expiry_management")
@@ -194,7 +291,11 @@ def run_day(
             if need_kg < 0.0:
                 raise ValueError(f"Factory demand for {pid!r} must be >= 0, got {need_kg}.")
 
-        reused_by_grade, remaining_after_reuse = reuse_mod.use_reuse(need_kg, bins)
+        if enable_reuse:
+            reused_by_grade, remaining_after_reuse = reuse_mod.use_reuse(need_kg, bins)
+        else:
+            # Reuse consumption disabled; leftover bin logging below remains active.
+            reused_by_grade, remaining_after_reuse = {}, need_kg
         given_kg, _ = issue_mod.factory_request(remaining_after_reuse, product)
         fefo_picks, unfulfilled_from_stock = expiry_mod.fefo_issue(
             product["batches"], given_kg, today_d
@@ -241,6 +342,20 @@ def run_day(
             headroom_kg=wh_headroom_before,
         )
 
+        recommended_order_kg = float(order_kg)
+        order_overridden = False
+        if order_qty_overrides and pid in order_qty_overrides:
+            order_overridden = True
+            rec_note = order_note
+            order_kg = float(order_qty_overrides[pid])
+            order_note = (
+                f"override: {order_kg:.1f} kg "
+                f"(recommended {recommended_order_kg:.1f} kg; {rec_note})"
+            )
+            if order_kg > wh_free_before:
+                over_by = order_kg - wh_free_before
+                order_note += f"; WARNING: exceeds free space by {over_by:.1f} kg"
+
         placed_batch_id: str | None = None
         predicted_eta_date: date | None = None
         if order_kg > 0 and auto_place_orders:
@@ -277,6 +392,7 @@ def run_day(
             "expired": expired,
             "at_risk_batches": at_risk_ids,
             "demand_need_kg": round(need_kg, 2),
+            "reuse_enabled": bool(enable_reuse),
             "reused_by_grade": dict(reused_by_grade),
             "fefo_picks": fefo_picks,
             "short_kg": round(short_kg, 2),
@@ -289,6 +405,10 @@ def run_day(
             "lead_time_days": fc["lead_time_days"],
             "lead_time_std_days": fc["lead_time_std_days"],
             "lead_sigma_source": fc["lead_sigma_source"],
+            "supplier_tier": fc["supplier_tier"],
+            "tier_overridden": bool(fc.get("tier_overridden", False)),
+            "recommended_order_kg": recommended_order_kg,
+            "order_overridden": order_overridden,
             "order_kg": float(order_kg),
             "order_note": order_note,
             "placed_batch_id": placed_batch_id,
@@ -314,15 +434,24 @@ def run_day(
         for wh in warehouses
     ]
 
+    completed_dates.add(date_str)
+    if run_key is not None:
+        completed_run_keys.add(run_key)
+
     day_result = {
-        "date": today_d.isoformat(),
+        "date": date_str,
+        "run_key": run_key,
+        "reuse_enabled": bool(enable_reuse),
         "products": product_reports,
         "warehouses": warehouse_summary,
     }
     state.setdefault("audit_log", []).append({
         "event": "run_day",
-        "date": today_d.isoformat(),
+        "date": date_str,
+        "run_key": run_key,
+        "reuse_enabled": bool(enable_reuse),
         "orders_placed": sum(1 for r in product_reports if r["placed_batch_id"]),
+        "orders_overridden": sum(1 for r in product_reports if r["order_overridden"]),
         "total_received": sum(len(r["received"]) for r in product_reports),
         "total_expired": sum(len(r["expired"]) for r in product_reports),
     })

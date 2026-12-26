@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import importlib.util
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,19 @@ DELAY_NUMERIC_COLS = (
     "expected_lead_days",
 )
 
+PARTS_REQUIRED_COLS = frozenset({
+    "part_id",
+    "part_name",
+    "warehouse_id",
+    "warehouse_cap_kg",
+})
+
+PARTS_POSITIVE_OPTIONAL_COLS = (
+    "pack_kg",
+    "moq_kg",
+    "shelf_life_days",
+)
+
 
 @dataclass(frozen=True)
 class CsvInputs:
@@ -75,6 +89,21 @@ class CsvInputs:
     delay_path: Path
     as_of_date: date | None
     summary: dict[str, Any]
+    parts_df: pd.DataFrame | None = None
+    parts_path: Path | None = None
+
+
+def _load_default_part_id_map() -> dict[str, str]:
+    """Read PART_ID_MAP from repo ./code/product_id_mapping.py without shadowing stdlib `code`."""
+    mapping_path = BASE_DIR / "code" / "product_id_mapping.py"
+    if not mapping_path.exists():
+        raise FileNotFoundError(f"Mapping module not found: {mapping_path}")
+    spec = importlib.util.spec_from_file_location("_sim_csv_part_mapping", mapping_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load {mapping_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return dict(mod.PART_ID_MAP)
 
 
 def parse_iso_date(value: date | datetime | str, field_name: str = "date") -> date:
@@ -345,14 +374,103 @@ def load_delay_history(
     return out
 
 
+def load_parts_list(
+    parts_csv: Path | str,
+    *,
+    weekly_df: pd.DataFrame | None = None,
+    delay_df: pd.DataFrame | None = None,
+    part_id_map: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Load and validate an uploaded parts-list CSV including ID aliases and bounds."""
+    path = _require_file(Path(parts_csv), "Parts list")
+    df = pd.read_csv(path)
+    if df.empty:
+        raise ValueError(f"Parts list CSV is empty: {path}")
+
+    missing = sorted(PARTS_REQUIRED_COLS.difference(df.columns))
+    if missing:
+        raise ValueError(f"Parts list CSV is missing required columns: {missing}")
+
+    out = df.copy()
+    for col in ("part_id", "part_name", "warehouse_id"):
+        if out[col].isna().any() or (out[col].astype(str).str.strip() == "").any():
+            raise ValueError(f"Parts list CSV column '{col}' contains null/blank values.")
+        out[col] = out[col].astype(str).str.strip()
+
+    dupes = out.duplicated(subset=["part_id"], keep=False)
+    if dupes.any():
+        bad = out.loc[dupes, "part_id"].unique().tolist()
+        raise ValueError(f"Parts list CSV contains duplicate part_id values: {bad}")
+
+    out["warehouse_cap_kg"] = _validate_finite_numeric(
+        out, "warehouse_cap_kg", "Parts list CSV", strictly_positive=True
+    )
+    cap_counts = out.groupby("warehouse_id")["warehouse_cap_kg"].nunique()
+    inconsistent_caps = cap_counts[cap_counts > 1]
+    if not inconsistent_caps.empty:
+        raise ValueError(
+            f"Parts list CSV has inconsistent warehouse_cap_kg for: "
+            f"{inconsistent_caps.index.tolist()}"
+        )
+
+    for opt_col in PARTS_POSITIVE_OPTIONAL_COLS:
+        if opt_col in out.columns:
+            non_null = out[opt_col].notna()
+            if non_null.any():
+                vals = _validate_finite_numeric(
+                    out.loc[non_null], opt_col, "Parts list CSV", strictly_positive=True
+                )
+                out[opt_col] = pd.Series(float("nan"), index=out.index, dtype=float)
+                out.loc[non_null, opt_col] = vals
+
+    alias_map = dict(part_id_map) if part_id_map is not None else _load_default_part_id_map()
+    if "delay_part_id" in out.columns:
+        resolved_aliases: list[str] = []
+        for pid, raw_alias in zip(out["part_id"], out["delay_part_id"]):
+            if pd.notna(raw_alias) and str(raw_alias).strip() != "":
+                resolved_aliases.append(str(raw_alias).strip())
+            elif pid in alias_map:
+                resolved_aliases.append(alias_map[pid])
+            else:
+                raise ValueError(
+                    f"Parts list CSV part_id {pid!r} has blank delay_part_id and no known alias."
+                )
+        out["delay_part_id"] = resolved_aliases
+    else:
+        unmapped = sorted(set(out["part_id"]).difference(alias_map.keys()))
+        if unmapped:
+            raise ValueError(
+                f"Parts list CSV contains unmapped part_id(s) with no delay_part_id alias: {unmapped}"
+            )
+        out["delay_part_id"] = out["part_id"].map(alias_map)
+
+    if delay_df is not None:
+        known_delay_ids = set(delay_df["part_id"].unique())
+        bad_aliases = sorted(set(out["delay_part_id"]).difference(known_delay_ids))
+        if bad_aliases:
+            raise ValueError(
+                f"Parts list CSV delay_part_id alias(es) not found in delay CSV: {bad_aliases}"
+            )
+
+    if weekly_df is not None:
+        missing_from_parts = sorted(set(weekly_df["part_id"].unique()).difference(set(out["part_id"])))
+        if missing_from_parts:
+            raise ValueError(
+                f"Weekly demand CSV part_id(s) missing from parts list CSV: {missing_from_parts}"
+            )
+
+    return out.sort_values("part_id").reset_index(drop=True)
+
+
 def load_inputs(
     weekly_csv: Path | str | None = None,
     delay_csv: Path | str | None = None,
     *,
+    parts_csv: Path | str | None = None,
     as_of_date: date | datetime | str | None = None,
     baseline_ratio_threshold: float = 0.65,
 ) -> CsvInputs:
-    """Load and validate Stage 1 inputs from the weekly demand CSV and data_v2.csv."""
+    """Load and validate Stage 1 inputs from the weekly demand CSV, data_v2.csv, and optional parts CSV."""
     weekly_path = Path(weekly_csv or DEFAULT_WEEKLY_DEMAND_CSV).resolve()
     delay_path = Path(delay_csv or DEFAULT_DELAY_DATA_CSV).resolve()
     as_of = parse_iso_date(as_of_date, "as_of_date") if as_of_date is not None else None
@@ -363,6 +481,16 @@ def load_inputs(
         baseline_ratio_threshold=baseline_ratio_threshold,
     )
     delay_df = load_delay_history(delay_path, as_of_date=as_of)
+
+    parts_df: pd.DataFrame | None = None
+    parts_path: Path | None = None
+    if parts_csv is not None:
+        parts_path = Path(parts_csv).resolve()
+        parts_df = load_parts_list(
+            parts_path,
+            weekly_df=weekly_df,
+            delay_df=delay_df,
+        )
 
     weekly_min = str(weekly_df["week_start"].min())
     weekly_max = str(weekly_df["week_start"].max())
@@ -393,6 +521,7 @@ def load_inputs(
         ),
         "delay_parts": sorted(delay_df["part_id"].unique().tolist()),
         "delay_tiers": sorted(delay_df["supplier_tier"].unique().tolist()),
+        "parts_list_rows": int(len(parts_df)) if parts_df is not None else None,
         "warnings": warnings,
     }
 
@@ -404,4 +533,24 @@ def load_inputs(
         delay_path=delay_path,
         as_of_date=as_of,
         summary=summary,
+        parts_df=parts_df,
+        parts_path=parts_path,
+    )
+
+
+def validate_uploaded_csvs(
+    weekly_csv: Path | str,
+    delay_csv: Path | str,
+    parts_csv: Path | str | None = None,
+    *,
+    as_of_date: date | datetime | str | None = None,
+    baseline_ratio_threshold: float = 0.65,
+) -> CsvInputs:
+    """Validate uploaded weekly demand, delay history, and optional parts-list CSVs."""
+    return load_inputs(
+        weekly_csv=weekly_csv,
+        delay_csv=delay_csv,
+        parts_csv=parts_csv,
+        as_of_date=as_of_date,
+        baseline_ratio_threshold=baseline_ratio_threshold,
     )

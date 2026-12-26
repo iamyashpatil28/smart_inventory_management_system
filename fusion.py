@@ -109,6 +109,7 @@ def build_delay_input_rows(
     supply_profiles: dict[str, dict[str, Any]],
     *,
     supplier_tier: str = "Primary",
+    tier_by_part: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     """Build Stage 3 delay inference rows matching code/forecast_builder.py schema."""
     today_d = _as_date(today, "today")
@@ -121,12 +122,15 @@ def build_delay_input_rows(
         if pid not in supply_profiles:
             raise KeyError(f"Product {pid!r} missing from supply_profiles.")
         profile = supply_profiles[pid]
-        if supplier_tier not in profile["tiers"]:
+        effective_tier = (
+            tier_by_part[pid] if tier_by_part and pid in tier_by_part else supplier_tier
+        )
+        if effective_tier not in profile["tiers"]:
             raise ValueError(
-                f"Supplier tier {supplier_tier!r} not available for {pid!r}; "
+                f"Supplier tier {effective_tier!r} not available for {pid!r}; "
                 f"available: {sorted(profile['tiers'].keys())}"
             )
-        tier_profile = profile["tiers"][supplier_tier]
+        tier_profile = profile["tiers"][effective_tier]
         typical_order_kg = float(profile["typical_order_kg"])
         pack_kg = float(profile["pack_kg"])
 
@@ -134,7 +138,7 @@ def build_delay_input_rows(
             "part_id": profile["delay_part_id"],
             "warehouse_id": unknown_wh,
             "supplier_name": tier_profile["supplier_name"],
-            "supplier_tier": supplier_tier,
+            "supplier_tier": effective_tier,
             "package_type": profile["package_type"],
             "package_count": typical_order_kg / pack_kg,
             "unit_weight_kg": pack_kg,
@@ -178,6 +182,7 @@ def fuse_forecasts(
     supply_profiles: dict[str, dict[str, Any]],
     *,
     supplier_tier: str = "Primary",
+    tier_by_part: dict[str, str] | None = None,
     lead_sigma: str = "historical",
 ) -> dict[str, dict[str, Any]]:
     """Fuse predictions, quantiles, limits, and supplier profiles into forecasts[part_id]."""
@@ -205,11 +210,14 @@ def fuse_forecasts(
                 raise KeyError(f"Part {pid!r} missing from {name}.")
 
         profile = supply_profiles[pid]
-        if supplier_tier not in profile["tiers"]:
+        effective_tier = (
+            tier_by_part[pid] if tier_by_part and pid in tier_by_part else supplier_tier
+        )
+        if effective_tier not in profile["tiers"]:
             raise ValueError(
-                f"Supplier tier {supplier_tier!r} missing for {pid!r}."
+                f"Supplier tier {effective_tier!r} missing for {pid!r}."
             )
-        tier_profile = profile["tiers"][supplier_tier]
+        tier_profile = profile["tiers"][effective_tier]
 
         dem_row = demand_idx.loc[pid]
         lim_row = limits_idx.loc[pid]
@@ -310,7 +318,8 @@ def fuse_forecasts(
             "arrival_lead_p90_days": round(arrival_lead_p90_days, 4),
             "spike_expected": bool(dem_row["predicted_spike_flag"]),
             "forecast_method": str(dem_row.get("forecast_method", "trained_demand_model_v1")),
-            "supplier_tier": supplier_tier,
+            "supplier_tier": effective_tier,
+            "tier_overridden": bool(tier_by_part and pid in tier_by_part),
             "supplier_name": str(tier_profile["supplier_name"]),
             "borrowed_supply_data": bool(profile["borrowed"]),
         }

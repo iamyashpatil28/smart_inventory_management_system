@@ -1,0 +1,246 @@
+{
+  "created_at_utc": "2026-12-26T09:56:45.194144+00:00",
+  "metadata": {
+    "data_max_actual_arrival_date": "2026-01-05",
+    "data_max_order_date": "2025-12-31",
+    "data_min_order_date": "2025-01-01",
+    "n_rows": 546,
+    "source_csv": "delay_train_2025.csv",
+    "trim_bounds": [
+      -1.5,
+      6.5
+    ],
+    "version": "v1_2025"
+  },
+  "profiles": {
+    "DIL_RCT_301": {
+      "borrowed": false,
+      "borrowed_from": null,
+      "delay_part_id": "DIL-309",
+      "moq_kg": 800.0,
+      "moq_source": "inferred_min_order_qty_proxy",
+      "pack_kg": 200.0,
+      "package_type": "200kg_Drum",
+      "part_id": "DIL_RCT_301",
+      "shelf_life_days": 180,
+      "tiers": {
+        "Backup": {
+          "delay_mean_days": 1.5513,
+          "delay_p10": 0.0,
+          "delay_p50": 1.0,
+          "delay_p90": 4.1,
+          "delay_spread_80_days": 4.1,
+          "delay_std_days": 1.8129,
+          "expected_lead_days": 8.5,
+          "n_shipments": 39,
+          "sigma_l_approx_days": 1.6016,
+          "supplier_name": "Kukdo Chemical Co."
+        },
+        "Primary": {
+          "delay_mean_days": 0.2413,
+          "delay_p10": -1.0,
+          "delay_p50": 0.0,
+          "delay_p90": 1.5,
+          "delay_spread_80_days": 2.5,
+          "delay_std_days": 1.2835,
+          "expected_lead_days": 3.5,
+          "n_shipments": 143,
+          "sigma_l_approx_days": 0.9766,
+          "supplier_name": "Aditya Birla Epoxy"
+        }
+      },
+      "typical_order_kg": 1800.0
+    },
+    "DIL_SLV_302": {
+      "borrowed": true,
+      "borrowed_from": "DIL-309",
+      "delay_part_id": "DIL-309",
+      "moq_kg": 800.0,
+      "moq_source": "inferred_min_order_qty_proxy",
+      "pack_kg": 200.0,
+      "package_type": "200kg_Drum",
+      "part_id": "DIL_SLV_302",
+      "shelf_life_days": 180,
+      "tiers": {
+        "Backup": {
+          "delay_mean_days": 1.5513,
+          "delay_p10": 0.0,
+          "delay_p50": 1.0,
+          "delay_p90": 4.1,
+          "delay_spread_80_days": 4.1,
+          "delay_std_days": 1.8129,
+          "expected_lead_days": 8.5,
+          "n_shipments": 39,
+          "sigma_l_approx_days": 1.6016,
+          "supplier_name": "Kukdo Chemical Co."
+        },
+        "Primary": {
+          "delay_mean_days": 0.2413,
+          "delay_p10": -1.0,
+          "delay_p50": 0.0,
+          "delay_p90": 1.5,
+          "delay_spread_80_days": 2.5,
+          "delay_std_days": 1.2835,
+          "expected_lead_days": 3.5,
+          "n_shipments": 143,
+          "sigma_l_approx_days": 0.9766,
+          "supplier_name": "Aditya Birla Epoxy"
+        }
+      },
+      "typical_order_kg": 1800.0
+    },
+    "EPX_BASE_101": {
+      "borrowed": false,
+      "borrowed_from": null,
+      "delay_part_id": "EPX-101",
+      "moq_kg": 2000.0,
+      "moq_source": "inferred_min_order_qty_proxy",
+      "pack_kg": 1000.0,
+      "package_type": "1000kg_IBC",
+      "part_id": "EPX_BASE_101",
+      "shelf_life_days": 365,
+      "tiers": {
+        "Backup": {
+          "delay_mean_days": 1.9615,
+          "delay_p10": 0.0,
+          "delay_p50": 1.0,
+          "delay_p90": 4.6,
+          "delay_spread_80_days": 4.6,
+          "delay_std_days": 2.2016,
+          "expected_lead_days": 9.0,
+          "n_shipments": 39,
+          "sigma_l_approx_days": 1.7969,
+          "supplier_name": "Olin Specialty Resins"
+        },
+        "Primary": {
+          "delay_mean_days": 0.283,
+          "delay_p10": -0.5,
+          "delay_p50": 0.0,
+          "delay_p90": 1.5,
+          "delay_spread_80_days": 2.0,
+          "delay_std_days": 0.8297,
+          "expected_lead_days": 4.0,
+          "n_shipments": 159,
+          "sigma_l_approx_days": 0.7812,
+          "supplier_name": "Hexion Specialty Chemicals"
+        }
+      },
+      "typical_order_kg": 5000.0
+    },
+    "EPX_NOV_102": {
+      "borrowed": true,
+      "borrowed_from": "EPX-101",
+      "delay_part_id": "EPX-101",
+      "moq_kg": 2000.0,
+      "moq_source": "inferred_min_order_qty_proxy",
+      "pack_kg": 1000.0,
+      "package_type": "1000kg_IBC",
+      "part_id": "EPX_NOV_102",
+      "shelf_life_days": 365,
+      "tiers": {
+        "Backup": {
+          "delay_mean_days": 1.9615,
+          "delay_p10": 0.0,
+          "delay_p50": 1.0,
+          "delay_p90": 4.6,
+          "delay_spread_80_days": 4.6,
+          "delay_std_days": 2.2016,
+          "expected_lead_days": 9.0,
+          "n_shipments": 39,
+          "sigma_l_approx_days": 1.7969,
+          "supplier_name": "Olin Specialty Resins"
+        },
+        "Primary": {
+          "delay_mean_days": 0.283,
+          "delay_p10": -0.5,
+          "delay_p50": 0.0,
+          "delay_p90": 1.5,
+          "delay_spread_80_days": 2.0,
+          "delay_std_days": 0.8297,
+          "expected_lead_days": 4.0,
+          "n_shipments": 159,
+          "sigma_l_approx_days": 0.7812,
+          "supplier_name": "Hexion Specialty Chemicals"
+        }
+      },
+      "typical_order_kg": 5000.0
+    },
+    "HRD_AMN_201": {
+      "borrowed": false,
+      "borrowed_from": null,
+      "delay_part_id": "HRD-204",
+      "moq_kg": 1000.0,
+      "moq_source": "inferred_min_order_qty_proxy",
+      "pack_kg": 200.0,
+      "package_type": "200kg_Drum",
+      "part_id": "HRD_AMN_201",
+      "shelf_life_days": 270,
+      "tiers": {
+        "Backup": {
+          "delay_mean_days": 1.8929,
+          "delay_p10": 0.0,
+          "delay_p50": 1.0,
+          "delay_p90": 6.15,
+          "delay_spread_80_days": 6.15,
+          "delay_std_days": 2.2867,
+          "expected_lead_days": 10.0,
+          "n_shipments": 28,
+          "sigma_l_approx_days": 2.4023,
+          "supplier_name": "Cardolite Bio-Hardeners"
+        },
+        "Primary": {
+          "delay_mean_days": 0.4746,
+          "delay_p10": -0.5,
+          "delay_p50": 0.0,
+          "delay_p90": 2.0,
+          "delay_spread_80_days": 2.5,
+          "delay_std_days": 1.1996,
+          "expected_lead_days": 5.0,
+          "n_shipments": 138,
+          "sigma_l_approx_days": 0.9766,
+          "supplier_name": "Evonik Curing Agents"
+        }
+      },
+      "typical_order_kg": 2000.0
+    },
+    "HRD_CYC_202": {
+      "borrowed": true,
+      "borrowed_from": "HRD-204",
+      "delay_part_id": "HRD-204",
+      "moq_kg": 1000.0,
+      "moq_source": "inferred_min_order_qty_proxy",
+      "pack_kg": 200.0,
+      "package_type": "200kg_Drum",
+      "part_id": "HRD_CYC_202",
+      "shelf_life_days": 270,
+      "tiers": {
+        "Backup": {
+          "delay_mean_days": 1.8929,
+          "delay_p10": 0.0,
+          "delay_p50": 1.0,
+          "delay_p90": 6.15,
+          "delay_spread_80_days": 6.15,
+          "delay_std_days": 2.2867,
+          "expected_lead_days": 10.0,
+          "n_shipments": 28,
+          "sigma_l_approx_days": 2.4023,
+          "supplier_name": "Cardolite Bio-Hardeners"
+        },
+        "Primary": {
+          "delay_mean_days": 0.4746,
+          "delay_p10": -0.5,
+          "delay_p50": 0.0,
+          "delay_p90": 2.0,
+          "delay_spread_80_days": 2.5,
+          "delay_std_days": 1.1996,
+          "expected_lead_days": 5.0,
+          "n_shipments": 138,
+          "sigma_l_approx_days": 0.9766,
+          "supplier_name": "Evonik Curing Agents"
+        }
+      },
+      "typical_order_kg": 2000.0
+    }
+  },
+  "schema_version": "1.0"
+}

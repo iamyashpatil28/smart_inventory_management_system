@@ -183,9 +183,20 @@ def predict_delay_point(
     orders_df: pd.DataFrame,
     *,
     deadband_days: float = 0.75,
+    deadband_by_part: dict[str, float] | None = None,
     model_path: Path | str | None = None,
 ) -> pd.DataFrame:
     """Run delay_model_v2.joblib while preserving index and `_part_id`."""
+    if not np.isfinite(deadband_days) or deadband_days < 0.0:
+        raise ValueError(f"deadband_days must be finite and >= 0, got {deadband_days!r}.")
+    if deadband_by_part is not None:
+        for pid, val in deadband_by_part.items():
+            fval = float(val)
+            if not np.isfinite(fval) or fval < 0.0:
+                raise ValueError(
+                    f"deadband_by_part[{pid!r}] must be finite and >= 0, got {val!r}."
+                )
+
     prep = _prepare_delay_features(orders_df)
     model = load_delay_model(model_path)
 
@@ -194,7 +205,14 @@ def predict_delay_point(
         raise ValueError("Point delay model returned non-finite predictions.")
 
     pred_series = pd.Series(raw_preds, index=prep.index).round(2)
-    shift_series = pred_series.where(pred_series >= deadband_days, 0.0).round(2)
+    key_col = "_part_id" if "_part_id" in prep.columns else "part_id"
+    if deadband_by_part:
+        db_series = prep[key_col].map(
+            lambda pid: float(deadband_by_part.get(pid, deadband_days))
+        )
+    else:
+        db_series = pd.Series(float(deadband_days), index=prep.index)
+    shift_series = pred_series.where(pred_series >= db_series, 0.0).round(2)
 
     cols = [
         "order_date",
@@ -208,6 +226,7 @@ def predict_delay_point(
     if "_part_id" in prep.columns:
         out.insert(0, "_part_id", prep["_part_id"].to_numpy())
     out["predicted_delay_days"] = pred_series
+    out["deadband_days_used"] = db_series.round(2)
     out["safety_lead_shift_days"] = shift_series
 
     assert_aligned(orders_df, out)

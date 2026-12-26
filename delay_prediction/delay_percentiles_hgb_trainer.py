@@ -6,7 +6,12 @@ import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import mean_pinball_loss
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_pinball_loss,
+    r2_score,
+    root_mean_squared_error,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
@@ -181,6 +186,16 @@ def delay_percentile_trainer(
     p_low, p_high = preds_test[:, 0], preds_test[:, -1]
     in_band = float(((y_test_arr >= p_low) & (y_test_arr <= p_high)).mean())
     avg_width = float((p_high - p_low).mean())
+
+    mid_idx = min(range(len(quantiles)), key=lambda i: abs(quantiles[i] - 0.5))
+    mid_preds = preds_test[:, mid_idx]
+    test_mae = float(mean_absolute_error(y_test_arr, mid_preds))
+    test_rmse = float(root_mean_squared_error(y_test_arr, mid_preds))
+    test_r2 = float(r2_score(y_test_arr, mid_preds)) if len(y_test_arr) >= 2 else float("nan")
+    print(
+        f"q{int(round(quantiles[mid_idx] * 100)):02d} point metrics -> "
+        f"Test MAE: {test_mae:.3f} days | Test RMSE: {test_rmse:.3f} days | Test R²: {test_r2:.3f}"
+    )
     print(
         f"p{int(round(quantiles[0] * 100)):02d}-p{int(round(quantiles[-1] * 100)):02d} "
         f"coverage: {in_band:.1%} | avg width: {avg_width:.2f} days"
@@ -201,6 +216,9 @@ def delay_percentile_trainer(
         "dropped_missing_target_test": missing_target_test,
         "trim_quantiles": trim_quantiles,
         "trim_bounds": [trim_low, trim_high] if trim_quantiles is not None else None,
+        "test_mae": round(test_mae, 4),
+        "test_rmse": round(test_rmse, 4),
+        "test_r2": None if pd.isna(test_r2) else round(test_r2, 4),
         "band_coverage": round(in_band, 4),
         "avg_band_width_days": round(avg_width, 4),
         "quantiles": quantile_metrics,

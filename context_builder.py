@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import math
 import sys
 import types
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,9 @@ import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
 CODE_DIR = BASE_DIR / "code"
+DEFAULT_SUPPLY_PROFILES_ARTIFACT = (
+    BASE_DIR / "delay_prediction" / "artifacts" / "supply_profiles_v1_2025.json"
+)
 _REPO_CODE_PKG = "_sim_repo_code"
 
 SUPPORTED_LIMIT_WINDOWS = {"12w": 12, "52w": 52}
@@ -66,6 +70,7 @@ class PipelineContext:
     state: dict[str, Any]
     as_of_date: date | None
     warnings: list[str]
+    supply_profiles_source: str = "computed_from_delay_csv"
 
 
 def normalize_limits_window(limits_window: str | int) -> tuple[str, int]:
@@ -317,6 +322,67 @@ def build_supply_profiles(
     return profiles
 
 
+def save_supply_profiles(
+    profiles: dict[str, dict[str, Any]],
+    out_path: Path | str = DEFAULT_SUPPLY_PROFILES_ARTIFACT,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> Path:
+    """Persist training-only supplier lookup profiles as a versioned JSON artifact."""
+    path = Path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": "1.0",
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "metadata": dict(metadata or {}),
+        "profiles": profiles,
+    }
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return path
+
+
+def load_supply_profiles(
+    artifact_path: Path | str = DEFAULT_SUPPLY_PROFILES_ARTIFACT,
+    *,
+    as_of_date: date | None = None,
+    required_parts: set[str] | frozenset[str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Load and validate a persisted supplier lookup artifact (with cutoff check)."""
+    path = Path(artifact_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Supply profiles artifact not found: {path}")
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or "profiles" not in payload:
+        raise ValueError(f"Invalid supply profiles artifact format: {path}")
+
+    metadata = dict(payload.get("metadata") or {})
+    profiles = payload["profiles"]
+    if not isinstance(profiles, dict) or not profiles:
+        raise ValueError(f"Supply profiles artifact contains no profiles: {path}")
+
+    if as_of_date is not None:
+        cutoff_key = metadata.get("data_max_actual_arrival_date") or metadata.get(
+            "data_max_order_date"
+        )
+        if cutoff_key:
+            max_dt = date.fromisoformat(str(cutoff_key))
+            if max_dt > as_of_date:
+                raise ValueError(
+                    f"Supply profiles artifact {path.name} contains data up to "
+                    f"{max_dt.isoformat()}, after as_of_date={as_of_date.isoformat()}."
+                )
+
+    if required_parts is not None:
+        missing = sorted(set(required_parts).difference(profiles.keys()))
+        if missing:
+            raise ValueError(
+                f"Supply profiles artifact {path.name} is missing part_id(s): {missing}"
+            )
+
+    return profiles, metadata
+
+
 def build_initial_state(
     limits: pd.DataFrame,
     supply_profiles: dict[str, dict[str, Any]],
@@ -382,6 +448,7 @@ def build_context(
     exclude_partial_weeks: bool = True,
     as_of_date: date | None = None,
     enforce_warehouse_cap: bool = True,
+    supply_profiles_path: Path | str | None = None,
     initial_batches: dict[str, list[dict[str, Any]]] | None = None,
     initial_arrivals: dict[str, list[dict[str, Any]]] | None = None,
     initial_bins: dict[str, dict[int, float]] | None = None,
@@ -397,11 +464,25 @@ def build_context(
         as_of_date=effective_as_of,
         enforce_warehouse_cap=enforce_warehouse_cap,
     )
-    supply_profiles = build_supply_profiles(
-        csv_inputs.delay_df,
-        weekly_df=csv_inputs.weekly_df,
-        as_of_date=effective_as_of,
-    )
+
+    if supply_profiles_path is not None:
+        supply_profiles, prof_meta = load_supply_profiles(
+            supply_profiles_path,
+            as_of_date=effective_as_of,
+            required_parts=set(csv_inputs.weekly_df["part_id"].unique()),
+        )
+        source_label = (
+            f"artifact:{Path(supply_profiles_path).name}"
+            f"({prof_meta.get('version', 'unversioned')})"
+        )
+    else:
+        supply_profiles = build_supply_profiles(
+            csv_inputs.delay_df,
+            weekly_df=csv_inputs.weekly_df,
+            as_of_date=effective_as_of,
+        )
+        source_label = "computed_from_delay_csv"
+
     state = build_initial_state(
         limits,
         supply_profiles,
@@ -418,4 +499,5 @@ def build_context(
         state=state,
         as_of_date=effective_as_of,
         warnings=warnings,
+        supply_profiles_source=source_label,
     )
